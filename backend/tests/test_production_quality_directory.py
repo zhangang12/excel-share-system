@@ -213,6 +213,28 @@ async def main():
             ))
             assert audit_count == 1
 
+        # #470 历史已结项项目无部门任务；发货以物流单据为准。
+        async with SessionLocal() as db:
+            legacy = models.Project(code=f"{year}-T470", name="历史项目", status="已完成")
+            db.add(legacy)
+            await db.flush()
+            db.add(models.Shipment(project_id=legacy.id, status="pending"))
+            await db.commit()
+        row = (await overview())[legacy.code]
+        assert (row["production_status"], row["shipment_status"]) == ("未记录", "未发货")
+        path = f"/projects/{legacy.id}/workflow"
+        flow = (await request("GET", path, headers=admin)).json()
+        assert all(dept["status"] == "none" for dept in flow["depts"]) and flow["ship_date"] is None
+        async with SessionLocal() as db:
+            shipment = await db.scalar(select(models.Shipment).where(models.Shipment.project_id == legacy.id))
+            shipment.status = "shipped"
+            shipment.shipped_at = datetime(2026, 12, 2, 17, 24, tzinfo=timezone.utc)
+            await db.commit()
+        row = (await overview())[legacy.code]
+        assert (row["production_status"], row["shipment_status"]) == ("未记录", "已发货")
+        flow = (await request("GET", path, headers=admin)).json()
+        assert (flow["ship_status"], flow["ship_date"], flow["gate_missing"]) == ("shipped", "2026-12-03", [])
+
     await engine.dispose()
     print(f"PASSED ({engine.dialect.name})")
 

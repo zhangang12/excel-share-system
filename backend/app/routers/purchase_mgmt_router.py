@@ -3,7 +3,7 @@ from datetime import datetime, timezone, date as _date, datetime as _dt, timedel
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Optional, List, Dict
 from collections import defaultdict
 from urllib.parse import quote
@@ -800,13 +800,30 @@ async def download_order_pdf(
     # 🆕 #146 需求五：受限采购员只能下载自己建的采购单
     if _buyer_restricted(current):
         rows = [x for x in rows if x.buyer_id == current.id]
+    return await _order_pdf_response(db, po_no, rows)
+
+
+@router.get("/receiving/orders/{po_no:path}/pdf")
+async def receiving_order_pdf(
+    po_no: str, supplier_id: int,
+    current: models.User = Depends(require_roles(*_RECEIVE_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    """收货单上查看正式采购单，包含同一供应商同一单号的待收、已收明细。"""
+    item = models.PurchaseItem
+    rows = (await db.scalars(select(item).where(
+        item.po_no == po_no, item.supplier_id == supplier_id,
+    ).order_by(item.id))).all()
+    return await _order_pdf_response(db, po_no, rows)
+
+
+async def _order_pdf_response(db: AsyncSession, po_no: str, rows: Sequence[models.PurchaseItem]):
     if not rows:
         raise HTTPException(404, "采购单不存在")
-    # 🆕 #146/#148 兜底：一单不该混供应商(存量迁移已拆),若仍有混合只渲染首供应商那部分,避免抬头串台
+    # 保留旧采购打印接口处理历史跨供应商重号的规则。
     sid0 = rows[0].supplier_id
-    rows = [x for x in rows if x.supplier_id == sid0]
-    sup = (await db.execute(select(models.Supplier).where(
-        models.Supplier.id == sid0))).scalar_one_or_none()
+    rows = [row for row in rows if row.supplier_id == sid0]
+    sup = rows[0].supplier
     grades = await _order_material_grades(db, rows)
     pdf_bytes = _render_po_pdf(po_no, sup.name if sup else "", rows, grades)
     fname = quote(f"采购单_{po_no}.pdf")

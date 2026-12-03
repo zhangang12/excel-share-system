@@ -352,6 +352,7 @@ class Shipment(Base):
     freight_cost: Mapped[Optional[float]] = mapped_column()
     freight_payer: Mapped[Optional[str]] = mapped_column(String(8), default="我方")  # 我方 / 到付
     freight_note: Mapped[Optional[str]] = mapped_column(String(128))
+    shipment_note: Mapped[Optional[str]] = mapped_column(Text)  # 物流看板备注，与财务使用的运费说明分开
     shipped_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     shipped_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"))
     # 🆕 发货清单：设计部推送仓库准备 -> 仓库备货完成 -> 物流可见（none/requested/ready）

@@ -12,7 +12,7 @@ export const projectsApi = {
   get: (id: number) => http.get<Project>(`/projects/${id}`).then(r => r.data),
   create: (data: { code: string; name: string; description?: string; status?: string; manager_id?: number | null }) =>
     http.post<Project>('/projects', data).then(r => r.data),
-  update: (id: number, data: Partial<Project>) =>
+  update: (id: number, data: Partial<Project> & { expected_name?: string }) =>
     http.put<Project>(`/projects/${id}`, data).then(r => r.data),
   remove: (id: number) =>
     http.delete<{ message: string }>(`/projects/${id}`).then(r => r.data),

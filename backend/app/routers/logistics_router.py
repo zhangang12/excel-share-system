@@ -10,7 +10,7 @@ from datetime import date, datetime, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_
 
@@ -55,6 +55,7 @@ class BoardRow(BaseModel):
     freight_cost: Optional[float] = None
     freight_payer: Optional[str] = None
     freight_note: Optional[str] = None
+    shipment_note: Optional[str] = None
     can_ship: bool = False
     gate_missing: list[str] = []     # 闸门缺口部门名
 
@@ -194,6 +195,7 @@ async def board(
             ship_doc_id=s.ship_doc_file_id,
             shipped_at=s.shipped_at,
             freight_cost=s.freight_cost, freight_payer=s.freight_payer, freight_note=s.freight_note,
+            shipment_note=s.shipment_note,
             can_ship=(s.status == "pending" and can),
             gate_missing=missing if s.status == "pending" else [],
         ))
@@ -242,7 +244,7 @@ async def update_receiver(
 
 
 class FreightIn(BaseModel):
-    freight_cost: Optional[float] = None
+    freight_cost: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     freight_payer: str = "我方"          # 我方 / 到付
     freight_note: Optional[str] = None
 
@@ -261,13 +263,33 @@ async def update_freight(
         raise HTTPException(404, "发货单不存在")
     if data.freight_payer not in ("我方", "到付"):
         raise HTTPException(400, "运费承担方须为 我方/到付")
-    s.freight_cost = data.freight_cost if (data.freight_cost or 0) > 0 else None
+    s.freight_cost = data.freight_cost
     s.freight_payer = data.freight_payer
     s.freight_note = (data.freight_note or "").strip() or None
     await db.commit()
     await write_audit(db, user=current, action="update_freight", target_type="shipment",
                       target_id=sid, detail=f"运费 {s.freight_cost} {s.freight_payer}")
     return schemas.Msg(message="物料运输费已保存")
+
+
+class ShipmentNoteIn(BaseModel):
+    shipment_note: str = Field(max_length=500)
+
+
+@router.put("/{sid}/note", response_model=schemas.Msg)
+async def update_shipment_note(
+    sid: int, data: ShipmentNoteIn,
+    current: models.User = Depends(require_roles("logistics")),
+    db: AsyncSession = Depends(get_db),
+):
+    shipment = await db.get(models.Shipment, sid)
+    if shipment is None:
+        raise HTTPException(404, "发货单不存在")
+    shipment.shipment_note = data.shipment_note.strip() or None
+    await db.commit()
+    await write_audit(db, user=current, action="update_shipment_note", target_type="shipment",
+                      target_id=sid, detail=shipment.shipment_note or "清空备注")
+    return schemas.Msg(message="发货备注已保存")
 
 
 @router.get("/receiver-by-code")

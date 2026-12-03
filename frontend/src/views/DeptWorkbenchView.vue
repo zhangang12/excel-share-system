@@ -15,6 +15,7 @@ import {
   type DeptOrder, type DeptOptions, type OrderAttachment, type GroupProjectRow, type DispatchOptions,
 } from '@/api/orders'
 import { datasheetsApi } from '@/api/datasheets'
+import { projectsApi } from '@/api/projects'
 import { http } from '@/api'
 import SheetmetalGrid from '@/components/SheetmetalGrid.vue'
 import FeedbackPanel from '@/components/FeedbackPanel.vue'
@@ -606,6 +607,37 @@ const statusFiltered = computed(() => {
   return orders.value.filter(o => s === '已完成' ? o.status === 'done' : o.status !== 'done')
 })
 const trackingList = computed(() => statusFiltered.value.filter(matchSearch))
+const renameOrder = ref<DeptOrder | null>(null)
+const renameValue = ref('')
+const renameVisible = ref(false)
+const renaming = ref(false)
+function openRename(row: DeptOrder) {
+  renameOrder.value = row
+  renameValue.value = row.project_name
+  renameVisible.value = true
+}
+async function saveProjectName() {
+  const row = renameOrder.value
+  const name = renameValue.value.trim()
+  if (!row || !name || name === row.project_name || renaming.value) return
+  renaming.value = true
+  try {
+    const project = await projectsApi.update(row.project_id, { name, expected_name: row.project_name })
+    for (const order of orders.value) {
+      if (order.project_id === project.id) order.project_name = project.name
+    }
+    renameVisible.value = false
+    ElMessage.success('项目名称已保存，项目目录已同步')
+  } catch (error: any) {
+    // 统一请求拦截器展示保存失败原因。项目已变化时刷新行，再由用户核对。
+    if ([404, 409].includes(error.response?.status)) {
+      renameVisible.value = false
+      await load()
+    }
+  } finally {
+    renaming.value = false
+  }
+}
 
 // ---- 🆕 外协订单：外协人员(后端 dept_config.OUTSOURCE_WORKERS 按账号配置)的任务单单列一个 tab，
 //      供负责人/管理层集中监控其订单状态；外协人员本人看不到该 tab（只看自己的「我的订单」）。
@@ -943,6 +975,21 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
       <el-button v-if="isLead || isMgr" type="primary" plain @click="openReport">{{ deptName }}报表</el-button>
       <PageRefresh :load="load" />
     </div>
+
+    <el-dialog v-model="renameVisible" title="修改项目名称" width="min(440px, 94vw)"
+               :close-on-click-modal="false" :close-on-press-escape="!renaming" :show-close="!renaming">
+      <el-form label-position="top" @submit.prevent="saveProjectName">
+        <el-form-item :label="renameOrder?.project_code + ' 项目名称'">
+          <el-input v-model="renameValue" maxlength="255" show-word-limit :disabled="renaming" />
+        </el-form-item>
+      </el-form>
+      <span class="muted">保存后，项目目录和该项目的部门任务将显示新名称。</span>
+      <template #footer>
+        <el-button :disabled="renaming" @click="renameVisible = false">取消</el-button>
+        <el-button type="primary" :loading="renaming" :disabled="!renameValue.trim() || renameValue.trim() === renameOrder?.project_name"
+                   @click="saveProjectName">保存</el-button>
+      </template>
+    </el-dialog>
 
     <!-- ===== 备机下单（设计部/管理层） ===== -->
     <el-dialog v-model="spareVisible" title="备机下单" width="560px" :close-on-click-modal="false">
@@ -1309,7 +1356,15 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                 <ProjectFlowButton :project-id="row.project_id" :code="row.project_code" />
               </template>
             </el-table-column>
-            <el-table-column prop="project_name" label="项目名称" min-width="180" show-overflow-tooltip />
+            <el-table-column prop="project_name" label="项目名称" min-width="180" show-overflow-tooltip>
+              <template #default="{ row }">
+                <div class="track-project-name">
+                  <span :title="row.project_name">{{ row.project_name }}</span>
+                  <el-button v-if="dept === 'design' && row.can_rename_project" link type="primary" :icon="EditPen"
+                             title="修改项目名称" aria-label="修改项目名称" @click="openRename(row)" />
+                </div>
+              </template>
+            </el-table-column>
             <el-table-column label="材料库位" min-width="120">
               <template #default="{ row }">
                 <span v-if="row.material_locations && row.material_locations.length">
@@ -2089,6 +2144,9 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
 </template>
 
 <style scoped>
+.track-project-name { display: flex; align-items: center; gap: 4px; }
+.track-project-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.track-project-name .el-button { flex: none; }
 .todo-grid {
   display: grid;
   /* #71 窄屏(<412px)不再横向溢出：min(380px,100%) 让单列可收缩 */

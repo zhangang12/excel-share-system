@@ -425,7 +425,10 @@ async def update_project(
     current: models.User = Depends(require_not_viewer),
     db: AsyncSession = Depends(get_db),
 ):
-    res = await db.execute(select(models.Project).where(models.Project.id == pid))
+    stmt = select(models.Project).where(models.Project.id == pid, models.Project.is_deleted.is_(False))
+    if data.expected_name is not None:
+        stmt = stmt.with_for_update(of=models.Project)
+    res = await db.execute(stmt)
     p = res.scalar_one_or_none()
     if not p:
         raise HTTPException(404, "项目不存在")
@@ -458,7 +461,13 @@ async def update_project(
     #   生产上出现没发货就被标完成）。同值提交放行，避免老客户端编辑名称时连带报错。
     if data.status is not None and data.status != p.status:
         raise HTTPException(400, "项目状态由物流确认发货自动更新，不能手工修改")
-    if data.name is not None: p.name = data.name
+    if data.name is not None:
+        name = data.name.strip()
+        if not name or len(name) > 255:
+            raise HTTPException(400, "项目名称须为 1 至 255 个字符")
+        if data.expected_name is not None and p.name not in (name, data.expected_name):
+            raise HTTPException(409, "项目名称已被其他人修改，请核对最新名称后再保存")
+        p.name = name
     if data.description is not None: p.description = data.description
     if data.manager_id is not None and current.has_role("admin", "manager"):
         p.manager_id = data.manager_id

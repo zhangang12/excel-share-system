@@ -186,6 +186,7 @@ class OrderOut(BaseModel):
     project_id: int
     project_code: str
     project_name: str
+    can_rename_project: bool = False
     dept: str
     status: str
     worker_id: Optional[int] = None
@@ -830,6 +831,7 @@ class ProjectCreate(BaseModel):
 class ProjectUpdate(BaseModel):
     code: Optional[str] = Field(default=None, min_length=1, max_length=64)
     name: Optional[str] = None
+    expected_name: Optional[str] = None
     description: Optional[str] = None
     status: Optional[str] = None
     manager_id: Optional[int] = None

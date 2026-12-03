@@ -468,10 +468,11 @@ const groupedRecv = computed<any[]>(() => {
   for (const it of recvItems.value) {
     const po = it.po_no
     if (!po) { out.push(it); continue }
-    let g = groups.get(po)
+    const key = JSON.stringify([it.supplier_id, po])
+    let g = groups.get(key)
     if (!g) {
       g = {
-        _isGroup: true, _key: 'g:' + po, po_no: po,
+        _isGroup: true, _key: 'g:' + key, po_no: po,
         supplier_name: it.supplier_name, supplier_id: it.supplier_id,
         qty: 0, received_amount: 0, receipt_count: 0, stock_location: null as string | null,
         _noteCount: 0,                // 🆕 #356 该单有几行带备注
@@ -479,7 +480,7 @@ const groupedRecv = computed<any[]>(() => {
         _odates: new Set<string>(),   // 🆕 #290 下单时间聚合
         children: [] as RecvItem[],
       }
-      groups.set(po, g); out.push(g)
+      groups.set(key, g); out.push(g)
     }
     g.children.push(it)
     g.qty += it.qty || 0
@@ -669,16 +670,13 @@ async function submitReceive() {
   } catch { /* handled */ } finally { recvSaving.value = false }
 }
 
-// 🆕 反馈#234/#235：点采购单号 → 新标签打开采购单 PDF(可查看+打印)
-async function viewPoPdf(poNo?: string | null) {
-  if (!poNo) return
-  const w = window.open('', '_blank')   // 先开窗口(避免异步后被拦截)
-  try {
-    const res = await http.get(`/purchase-mgmt/orders/${encodeURIComponent(poNo)}/pdf`, { responseType: 'blob' })
-    const url = URL.createObjectURL(res.data as Blob)
-    if (w) { w.location.href = url } else { window.open(url, '_blank') }
-    setTimeout(() => URL.revokeObjectURL(url), 60000)
-  } catch { if (w) w.close(); ElMessage.error('打开采购单失败') }
+function viewPoPdf(row: RecvItem) {
+  if (!row.po_no) return
+  const path = `/purchase-mgmt/receiving/orders/${encodeURIComponent(row.po_no)}/pdf`
+  previewRef.value?.openPdf(`采购单_${row.po_no}.pdf`, async () => {
+    const res = await http.get<Blob>(path, { params: { supplier_id: row.supplier_id }, responseType: 'blob' })
+    return res.data
+  })
 }
 // 🆕 查看某明细的收货单（预览最新一张）
 async function viewReceipts(item: RecvItem) {
@@ -1705,7 +1703,7 @@ function applyPoPick() {
                 <template #default="{ row }">
                   <el-tag v-if="row._isGroup" size="small" type="warning" effect="plain" style="margin-right:4px">合并{{ row._count }}</el-tag>
                   <!-- 🆕 反馈#234/#235：点采购单号查看/打印采购单 -->
-                  <el-button v-if="row.po_no" link type="primary" class="code" style="padding:0" @click="viewPoPdf(row.po_no)">{{ row.po_no }}</el-button>
+                  <el-button v-if="row.po_no" link type="primary" class="code" style="padding:0" @click="viewPoPdf(row)">{{ row.po_no }}</el-button>
                   <span v-else class="code">—</span>
                 </template>
               </el-table-column>
@@ -1764,10 +1762,10 @@ function applyPoPick() {
                   <span v-else class="muted small">—</span>
                 </template>
               </el-table-column>
-              <el-table-column label="操作" width="168" align="center" fixed="right" :show-overflow-tooltip="false">
+              <el-table-column label="操作" width="184" align="center" fixed="right" :show-overflow-tooltip="false">
                 <template #default="{ row }">
                   <!-- 🆕 固定列直达采购单：合并/单行都能一键点开采购单PDF，不再依赖会被截断的采购单号链接 -->
-                  <el-button v-if="row.po_no" size="small" link type="primary" @click="viewPoPdf(row.po_no)">采购单</el-button>
+                  <el-button v-if="row.po_no" size="small" link type="primary" @click="viewPoPdf(row)">查看采购单</el-button>
                   <el-button v-if="row._isGroup" size="small" :type="recvReceived ? 'default' : 'primary'" plain @click="openBatchReceiveGroup(row)">
                     {{ recvReceived ? '合并修改' : '合并收货' }}
                   </el-button>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 🆕 统一附件预览：图片 / PDF 内嵌；xls·xlsx 渲成表格(SheetJS)；docx 渲成文档(docx-preview)；
 //    doc(旧版二进制)·dwg(CAD) 无法网页渲染 → 下载。库按需动态导入，不拖累首屏。
-import { ref, nextTick } from 'vue'
+import { ref, nextTick, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Download } from '@element-plus/icons-vue'
 import { attExt, isImageAtt, isPdfAtt, attachmentBlob, attachmentBlobUrl } from '@/api/attachments'
@@ -21,16 +21,42 @@ const xlsxActive = ref('')
 let xlsxWb: any = null
 const docxHost = ref<HTMLElement | null>(null)
 let curBlobUrl = ''
+let pdfRequest = 0
 const curAtt = ref<Att | null>(null)   // 🆕 当前预览的附件，供弹窗「下载」按钮使用
 
 function cleanup() {
+  pdfRequest++
   if (curBlobUrl) { URL.revokeObjectURL(curBlobUrl); curBlobUrl = '' }
   imgUrl.value = ''; pdfUrl.value = ''; xlsxHtml.value = ''
   xlsxSheets.value = []; xlsxActive.value = ''; xlsxWb = null
   if (docxHost.value) docxHost.value.innerHTML = ''
 }
 
+// 采购单等即时生成的 PDF 与附件共用同一弹窗，直接在桌面端内预览。
+async function openPdf(name: string, load: () => Promise<Blob>, att: Att | null = null) {
+  cleanup()
+  const request = pdfRequest
+  curAtt.value = att
+  title.value = name
+  visible.value = true
+  mode.value = 'pdf'
+  loading.value = true
+  try {
+    const blob = await load()
+    if (request !== pdfRequest) return
+    curBlobUrl = URL.createObjectURL(blob)
+    pdfUrl.value = curBlobUrl
+  } catch {
+    if (request !== pdfRequest) return
+    ElMessage.error('PDF 加载失败')
+    if (!att) visible.value = false
+  } finally {
+    if (request === pdfRequest) loading.value = false
+  }
+}
+
 async function open(att: Att) {
+  if (isPdfAtt(att.name)) return openPdf(att.name, () => attachmentBlob(att.id), att)
   title.value = att.name
   curAtt.value = att
   cleanup()
@@ -41,12 +67,6 @@ async function open(att: Att) {
     visible.value = true; loading.value = true; mode.value = 'image'
     try { curBlobUrl = await attachmentBlobUrl(att.id); imgUrl.value = curBlobUrl }
     catch { ElMessage.error('图片加载失败') } finally { loading.value = false }
-    return
-  }
-  if (isPdfAtt(att.name)) {
-    visible.value = true; loading.value = true; mode.value = 'pdf'
-    try { curBlobUrl = await attachmentBlobUrl(att.id); pdfUrl.value = curBlobUrl }
-    catch { ElMessage.error('PDF 加载失败') } finally { loading.value = false }
     return
   }
   if (ext === 'xlsx' || ext === 'xls') {
@@ -119,8 +139,17 @@ async function selectSheet(name: string) {
 }
 
 function onClose() { cleanup(); mode.value = '' }
-function doDownload() { if (curAtt.value) downloadAttachment(curAtt.value) }
-defineExpose({ open })
+function doDownload() {
+  if (curAtt.value) return downloadAttachment(curAtt.value)
+  if (pdfUrl.value) {
+    const link = document.createElement('a')
+    link.href = pdfUrl.value
+    link.download = title.value
+    link.click()
+  }
+}
+onBeforeUnmount(cleanup)
+defineExpose({ open, openPdf })
 </script>
 
 <template>
@@ -135,7 +164,7 @@ defineExpose({ open })
     <template #header>
       <div class="att-head">
         <span class="att-title" :title="title">{{ title }}</span>
-        <el-button type="primary" :icon="Download" size="small" @click="doDownload">下载</el-button>
+        <el-button type="primary" :icon="Download" size="small" :disabled="!curAtt && !pdfUrl" @click="doDownload">下载</el-button>
       </div>
     </template>
     <div v-loading="loading" class="att-body">
@@ -146,7 +175,7 @@ defineExpose({ open })
            PDF 是用 blob URL 内嵌的，Chrome 内置阅读器工具栏上那个下载按钮
            下的是 blob，文件名会变成一串 UUID，桌面客户端里干脆没反应。
            `#toolbar=0` 把内置工具栏隐掉，只留我们自己那个能正确命名的下载。 -->
-      <iframe v-else-if="mode === 'pdf'" :src="pdfUrl + '#toolbar=0&navpanes=0'"
+      <iframe v-else-if="mode === 'pdf'" :src="pdfUrl ? pdfUrl + (curAtt ? '#toolbar=0&navpanes=0' : '') : undefined"
               style="width:100%;height:100%;border:none"></iframe>
       <div v-else-if="mode === 'xlsx'">
         <div v-if="xlsxSheets.length > 1" style="margin-bottom:8px">
@@ -161,7 +190,7 @@ defineExpose({ open })
     <template #footer>
       <span class="dl-tip">要保存到本地就点右边「下载」</span>
       <el-button @click="visible = false">关闭</el-button>
-      <el-button type="primary" size="large" :icon="Download" @click="doDownload">
+      <el-button type="primary" size="large" :icon="Download" :disabled="!curAtt && !pdfUrl" @click="doDownload">
         下载{{ curAtt?.name ? `「${curAtt.name}」` : '' }}
       </el-button>
     </template>

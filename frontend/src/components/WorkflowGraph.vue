@@ -4,6 +4,9 @@ import { computed } from 'vue'
 import type { Workflow } from '@/api/collab'
 
 const props = defineProps<{ wf: Workflow }>()
+const closedWithoutTasks = computed(() =>
+  (props.wf.ship_status === 'shipped' || ['已完成', '已归档'].includes(props.wf.status)) &&
+  props.wf.depts.length > 0 && props.wf.depts.every(d => d.status === 'none'))
 
 const STATUS_CLS: Record<string, string> = {
   done: 'done', in_progress: 'doing', assigned: 'doing',
@@ -23,8 +26,8 @@ const shipTxt = computed(() =>
 <template>
   <div class="wf">
     <!-- 销售下单 -->
-    <div class="wf-node done">
-      <div class="wf-h">💼 销售下单</div>
+    <div class="wf-node" :class="{ done: !closedWithoutTasks }">
+      <div class="wf-h">💼 {{ closedWithoutTasks ? '项目信息' : '销售下单' }}</div>
       <div class="wf-kv">销售：{{ wf.sales_name || '—' }}</div>
       <div class="wf-kv">签订：{{ wf.sign_date || '—' }}</div>
       <div class="wf-kv">交货：{{ wf.deliver_date || '—' }}</div>
@@ -36,7 +39,7 @@ const shipTxt = computed(() =>
       <div class="wf-parallel-label">⫶ 并行执行（销售派单 → 各部门负责人分派）</div>
       <div class="wf-parallel-nodes">
         <div v-for="d in wf.depts" :key="d.dept" class="wf-node" :class="STATUS_CLS[d.status] || 'idle'">
-          <div class="wf-h">{{ d.name }} <span class="wf-pill">{{ STATUS_TXT[d.status] || d.status }}</span></div>
+          <div class="wf-h">{{ d.name }} <span class="wf-pill">{{ closedWithoutTasks ? '无任务记录' : STATUS_TXT[d.status] || d.status }}</span></div>
           <!-- 🆕 反馈#219/#220：生产部展开钣金/装配/封板三组(负责人+完成),不再显示空的"负责人—" -->
           <template v-if="d.dept === 'produce' && d.groups && d.groups.length">
             <div v-for="g in d.groups" :key="g.group" class="wf-grp">
@@ -45,10 +48,10 @@ const shipTxt = computed(() =>
               <span class="wf-grp-s" :class="g.done ? 'good' : ''">{{ g.done ? '已完成' : '进行中' }}</span>
             </div>
           </template>
-          <template v-else-if="d.dept === 'produce'">
+          <template v-else-if="!closedWithoutTasks && d.dept === 'produce'">
             <div class="wf-kv">尚未派发钣金/装配组</div>
           </template>
-          <template v-else>
+          <template v-else-if="!closedWithoutTasks">
             <div class="wf-kv">负责人：{{ d.worker_name || '—' }}</div>
             <div class="wf-kv">预计完成：{{ d.due_date || '—' }}</div>
             <div class="wf-kv">实际完成：{{ d.done_date || '—' }}</div>
@@ -73,6 +76,7 @@ const shipTxt = computed(() =>
     <!-- 物流 -->
     <div class="wf-node" :class="shipCls">
       <div class="wf-h">🚚 物流发货 <span class="wf-pill">{{ shipTxt }}</span></div>
+      <div v-if="wf.ship_date" class="wf-kv">发货日期：{{ wf.ship_date }}</div>
       <div class="wf-kv">仓库清单：{{ wf.ship_list_count }} 个</div>
       <div v-if="wf.gate_missing.length" class="wf-kv bad">待齐：{{ wf.gate_missing.join('、') }}</div>
     </div>

@@ -23,7 +23,7 @@ from sqlalchemy.orm import contains_eager
 
 from ..database import get_db
 from .. import models, schemas
-from ..deps import get_current_user, require_roles
+from ..deps import editable_project_ids, get_current_user, require_roles
 from ..dept_config import DEPTS, OUTSOURCE_WORKERS, BUYER_SHEET_MAP, compute_efficiency
 from ..notify import push_message
 from ..utils import write_audit
@@ -254,7 +254,8 @@ def _order_to_out(o: models.DeptOrder, files: dict[str, list],
                   produce_groups: Optional[list] = None,
                   standard_datasheet_id: Optional[int] = None,
                   packlist_status: Optional[str] = None,
-                  material_locations: Optional[list] = None) -> schemas.OrderOut:
+                  material_locations: Optional[list] = None,
+                  can_rename_project: bool = False) -> schemas.OrderOut:
     eff, on_time, _od = compute_efficiency(o.start_date, o.due_date, o.done_date)
     today_s = date.today().isoformat()
     overdue = bool(
@@ -265,6 +266,7 @@ def _order_to_out(o: models.DeptOrder, files: dict[str, list],
         id=o.id, project_id=o.project_id,
         project_code=o.project.code if o.project else "",
         project_name=o.project.name if o.project else "",
+        can_rename_project=can_rename_project,
         dept=o.dept, status=o.status,
         worker_id=o.worker_id, worker_name=_uname(o.worker),
         req_text=o.req_text,
@@ -417,10 +419,14 @@ async def list_orders(
             if loc_ and loc_ not in loc_map.setdefault(pid_, []):
                 loc_map[pid_].append(loc_)
 
+    rename_ids: set[int] = set()
+    if _is_mgr(current) or _is_lead(current, "design"):
+        rename_ids = await editable_project_ids(db, current, {o.project_id for o in orders if o.dept == "design"})
+
     return [
         _order_to_out(o, files[o.id], names.get(o.notify_user_id), pg_map.get(o.id),
                       std_map.get(o.project_id), packlist_map.get(o.project_id),
-                      loc_map.get(o.project_id))
+                      loc_map.get(o.project_id), can_rename_project=o.dept == "design" and o.project_id in rename_ids)
         for o in orders
     ]
 

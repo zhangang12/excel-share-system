@@ -1,10 +1,10 @@
 <script setup lang="ts">
 // 🆕 v3 物流发货部：发货看板 + D5 闸门 + 收货信息 + 确认发货回传销售台账
 import { ref, onMounted, reactive, computed } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Van, Edit, Clock, Phone, Location } from '@element-plus/icons-vue'
 import { http } from '@/api'
-import { fmtMoney } from '@/api/sales'
+import { fmtMoney } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 import { downloadAttachment } from '@/api/orders'
 import ProjectFlowButton from '@/components/ProjectFlowButton.vue'   // 🆕 #385 全流程进度同步到各部门
@@ -38,16 +38,16 @@ interface BoardRow {
   freight_cost?: number | null
   freight_payer?: string | null
   freight_note?: string | null
+  shipment_note?: string | null
   can_ship: boolean
   gate_missing: string[]
 }
 
 const auth = useAuthStore()
-const isMgr = computed(() => auth.isAdmin)
 // 🆕 反馈#394（王芹）「增加强制发货的功能」——功能 #367 就做了，**但当时只改了后端**：
 //   `logistics_router` 里 can_force 已含 logistics 角色，前端「强制」按钮却还挂着 v-if="isMgr"，
 //   物流的人根本看不见这个按钮，等于没做。改权限记得两边一起看。
-const canForce = computed(() => auth.isAdmin || auth.hasRole('logistics'))
+const canManageShipment = computed(() => auth.isAdmin || auth.hasRole('logistics'))
 const loading = ref(false)
 const rows = ref<BoardRow[]>([])
 
@@ -166,6 +166,20 @@ async function saveFreight() {
     frVisible.value = false
     await load()
   } catch (e: any) { ElMessage.error(e?.response?.data?.detail || '保存失败') } finally { savingFr.value = false }
+}
+
+async function editShipmentNote(row: BoardRow) {
+  const result = await ElMessageBox.prompt('发货备注', `编辑备注 · ${row.code}`, {
+    inputType: 'textarea', inputValue: row.shipment_note ?? '',
+    inputValidator: value => (value || '').length <= 500 || '备注最多 500 字',
+    confirmButtonText: '保存', cancelButtonText: '取消',
+  }).catch(() => null)
+  if (!result) return
+  const note = (result.value || '').trim()
+  if (note === (row.shipment_note ?? '')) return
+  await http.put(`/logistics/${row.id}/note`, { shipment_note: note })
+  await load()
+  ElMessage.success('发货备注已保存')
 }
 
 // 确认发货
@@ -304,14 +318,23 @@ async function confirmShip(force = false) {
           </template>
         </el-table-column>
         <!-- 🆕 #201 物料运输费 -->
-        <el-table-column label="运费" min-width="120" align="center">
+        <el-table-column label="运费" min-width="146" align="center">
           <template #default="{ row }">
-            <div v-if="row.freight_cost" style="line-height:1.4">
-              <b style="color:var(--el-color-primary)">{{ fmtMoney(row.freight_cost) }}</b>
+            <div v-if="row.freight_cost != null || row.freight_payer === '到付'" style="line-height:1.4">
+              <b v-if="row.freight_cost != null" style="color:var(--el-color-primary)">{{ fmtMoney(row.freight_cost, '¥0.00') }}</b>
+              <span v-else class="muted">金额未填</span>
               <el-tag size="small" :type="row.freight_payer === '到付' ? 'info' : 'warning'" effect="plain" style="margin-left:4px">{{ row.freight_payer || '我方' }}</el-tag>
-              <el-button size="small" link type="primary" :icon="Edit" @click="openFreight(row)" style="margin-left:2px" />
+              <el-button v-if="canManageShipment" size="small" link type="primary" :icon="Edit" aria-label="编辑运费" @click="openFreight(row)" />
             </div>
-            <el-button v-else size="small" link type="primary" :icon="Edit" @click="openFreight(row)">录入</el-button>
+            <el-button v-else-if="canManageShipment" size="small" link type="primary" :icon="Edit" @click="openFreight(row)">录入</el-button>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="shipment_note" label="备注" min-width="156">
+          <template #default="{ row }">
+            <el-button v-if="canManageShipment" size="small" link type="primary" :icon="Edit"
+                       :aria-label="row.shipment_note ? '编辑备注' : '填写备注'" @click="editShipmentNote(row)">{{ row.shipment_note ? '' : '填写备注' }}</el-button>
+            <span>{{ row.shipment_note || (canManageShipment ? '' : '—') }}</span>
           </template>
         </el-table-column>
         <!-- ⚠️ 反馈#397（王芹）「更新了版本还是未看到强制发货的按钮」——按钮**一直都在**，
@@ -336,7 +359,7 @@ async function confirmShip(force = false) {
                 <el-tooltip :content="`待部门完成：${row.gate_missing.join('、')}`" placement="top">
                   <span><el-button size="small" disabled :icon="Clock">待部门完成</el-button></span>
                 </el-tooltip>
-                <el-button v-if="canForce" size="small" type="warning" plain @click="openShip(row)">强制发货</el-button>
+                <el-button v-if="canManageShipment" size="small" type="warning" plain @click="openShip(row)">强制发货</el-button>
               </div>
             </template>
           </template>
@@ -372,7 +395,7 @@ async function confirmShip(force = false) {
     <el-dialog v-model="frVisible" :title="`物料运输费 · ${frRow?.code || ''}`" width="420px">
       <el-form label-position="top">
         <el-form-item label="运费金额（元）">
-          <el-input-number v-model="frForm.freight_cost" :min="0" :precision="2" :controls="false" style="width:100%" placeholder="留空/0 表示无运费" />
+          <el-input-number v-model="frForm.freight_cost" :min="0" :precision="2" :controls="false" style="width:100%" placeholder="可输入 0 元，留空表示金额未填" />
         </el-form-item>
         <el-form-item label="承担方">
           <el-radio-group v-model="frForm.freight_payer">

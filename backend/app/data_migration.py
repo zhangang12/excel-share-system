@@ -115,6 +115,7 @@ _NEW_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("freight_cost", "FLOAT"),              # 🆕 #201 物料运输费
         ("freight_payer", "VARCHAR(8)"),        # 🆕 #201 我方/到付
         ("freight_note", "VARCHAR(128)"),
+        ("shipment_note", "TEXT"),
     ],
     "attendance_monthly": [                     # 🆕 #239 迟到/早退/缺卡次数(是否全勤由三者+请假/出勤自动推导)
         ("late_count", "INTEGER DEFAULT 0"),

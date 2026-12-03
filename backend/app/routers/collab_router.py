@@ -63,6 +63,7 @@ class WfOut(BaseModel):
     purchase_list_count: int = 0  # 电工采购清单数（→采购）
     ship_list_count: int = 0      # 仓库发货清单数（→物流）
     ship_status: str = "pending"
+    ship_date: Optional[str] = None
     can_ship: bool = False
     gate_missing: list[str] = []
 
@@ -164,6 +165,10 @@ async def project_workflow(
     r2 = await db.execute(select(models.Shipment).where(models.Shipment.project_id == pid))
     sh = r2.scalar_one_or_none()
     can, missing = _gate(active_orders)
+    ship_date = None
+    if sh and sh.status == "shipped":
+        from ..overdue import _cn_date
+        ship_date = _cn_date(sh.shipped_at) if sh.shipped_at else (led.ship_date if led else None)
 
     return WfOut(
         project_id=pid, code=p.code, name=p.name, status=p.status,
@@ -171,7 +176,7 @@ async def project_workflow(
         sign_date=extra.get("__o__签订日期"), deliver_date=extra.get("__o__交货日期"),
         depts=depts_out,
         sheetpkg_count=sheetpkg, purchase_list_count=plist, ship_list_count=shiplist,
-        ship_status=sh.status if sh else "pending",
+        ship_status=sh.status if sh else "pending", ship_date=ship_date,
         can_ship=bool(sh and sh.status == "pending" and can),
         gate_missing=missing if (sh and sh.status == "pending") else [],
     )

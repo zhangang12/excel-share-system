@@ -170,19 +170,21 @@ async def user_can_view_project(
     return res.scalar_one_or_none() is not None
 
 
+async def editable_project_ids(
+    db: AsyncSession, user: models.User, project_ids: set[int],
+) -> set[int]:
+    """在给定项目中找出可编辑的项目；列表与单项目写入共用此权限判定。"""
+    if not project_ids or not user.role_codes:
+        return set()
+    if user.has_role("admin", "manager"):
+        return project_ids
+    member = models.ProjectMember
+    return set(await db.scalars(select(member.project_id).where(
+        member.project_id.in_(project_ids), member.user_id == user.id, member.permission == "edit",
+    )))
+
+
 async def user_can_edit_project(
     db: AsyncSession, user: models.User, project: models.Project
 ) -> bool:
-    if not user.role_codes:
-        return False
-    # admin / manager：全可编辑
-    if user.has_role("admin", "manager"):
-        return True
-    res = await db.execute(
-        select(models.ProjectMember).where(
-            models.ProjectMember.project_id == project.id,
-            models.ProjectMember.user_id == user.id,
-        )
-    )
-    m = res.scalar_one_or_none()
-    return m is not None and m.permission == "edit"
+    return project.id in await editable_project_ids(db, user, {project.id})

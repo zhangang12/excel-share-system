@@ -6,6 +6,7 @@ import { Edit, Delete, Upload, Setting, Search, Download } from '@element-plus/i
 import axios from 'axios'
 import { overviewApi } from '@/api/overview'
 import { projectsApi } from '@/api/projects'
+import ProjectFlowButton from '@/components/ProjectFlowButton.vue'
 import { permApi } from '@/api/permissions'
 // 字段权限统一在「权限管理 → 权限矩阵」页配置，不再挂在表头
 import { useRealtime } from '@/composables/useRealtime'
@@ -749,9 +750,11 @@ onMounted(load)
             </span>
           </template>
         </el-table-column>
-        <el-table-column v-if="projectKind === 'spare' && isAdmin" label="操作" width="96" fixed="right" align="center">
+        <el-table-column v-if="auth.canViewDetail || auth.hasRole('sales_lead') || isAdmin" label="操作"
+                         :width="projectKind === 'spare' && isAdmin ? 124 : 66" fixed="right" align="center">
           <template #default="{ row }">
-            <el-button v-if="row.shipment_status !== '已发货'" link type="danger"
+            <ProjectFlowButton :project-id="row.id" :code="row.code" />
+            <el-button v-if="projectKind === 'spare' && isAdmin && row.shipment_status !== '已发货'" link type="danger"
                        :loading="voidingSpareId === row.id" :disabled="voidingSpareId !== null"
                        @click="voidSpare(row)">
               整单作废

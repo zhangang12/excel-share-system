@@ -33,6 +33,7 @@ export interface Workflow {
   purchase_list_count: number
   ship_list_count: number
   ship_status: string
+  ship_date?: string | null
   can_ship: boolean
   gate_missing: string[]
 }

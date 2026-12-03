@@ -60,6 +60,16 @@ async def _directory_rows(db: AsyncSession, projects: list[models.Project]) -> l
     for pid, done_at in checks:
         (pending if done_at is None else inspected).add(pid)
 
+    # 已结项的历史项目可能只建了目录。缺少生产任务和质检记录时，不能推断还在生产。
+    closed = {p.id for p in projects if p.status in ("已完成", "已归档")} - shipped
+    if closed:
+        production_orders = models.DeptOrder
+        with_tasks = await db.scalars(select(production_orders.project_id).where(
+            production_orders.project_id.in_(closed), production_orders.dept == "produce",
+            production_orders.status != "voided",
+        ).distinct())
+        closed.difference_update(with_tasks)
+
     rows = []
     for p in projects:
         production = "进行中"
@@ -67,7 +77,7 @@ async def _directory_rows(db: AsyncSession, projects: list[models.Project]) -> l
             production = "待质检"
         elif p.id in inspected:
             production = "已完成"
-        elif p.id in shipped:
+        elif p.id in shipped or p.id in closed:
             production = "未记录"
         rows.append(schemas.OverviewProjectRow(
             id=p.id, code=p.code, name=p.name, status=p.status,

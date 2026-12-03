@@ -17,6 +17,7 @@ export interface DeptOrder {
   project_id: number
   project_code: string
   project_name: string
+  can_rename_project?: boolean
   dept: string
   status: 'pending_assign' | 'assigned' | 'in_progress' | 'done' | 'voided'
   worker_id?: number | null
