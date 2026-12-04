@@ -18,6 +18,7 @@ from ..database import get_db
 from .. import models, schemas
 from ..deps import get_current_user, require_roles
 from ..dept_config import DEPTS
+from ..spare_calls import validate_spare_shipment
 from ..notify import push_message
 from ..utils import write_audit
 from .attachments_router import save_upload
@@ -333,6 +334,7 @@ async def confirm_ship(
     s = res.scalar_one_or_none()
     if not s:
         raise HTTPException(404, "发货单不存在")
+    await validate_spare_shipment(db, s)
     if s.status == "shipped":
         raise HTTPException(400, "该项目已发货（E1 一项目一次发货）")
 

@@ -55,7 +55,7 @@ function tplFieldId(label: string): number | null {
 // 一览的数据与项目详情完全独立——meta 列存 row.extra['__o__<label>']。
 type OverviewTplCol = {
   label: string
-  source: 'code' | 'name' | 'production_status' | 'shipment_status' | 'meta' | 'derived'
+  source: 'code' | 'name' | 'production_status' | 'shipment_status' | 'meta' | 'derived' | 'spare_available_qty'
   derived?: 'duration' | 'elapsed' | 'remaining' | 'design_days'
   // fallbackDerived: source='meta' 但 meta 无值时，按这个派生公式算
   // 即"可编辑但有默认公式"——用户填了就用填的，没填就显示算出的值
@@ -71,6 +71,7 @@ const OVERVIEW_FIELDS: OverviewTplCol[] = [
   { label: '项目编号',     source: 'code',    editable: false, widthPct: 7 },
   { label: '项目名称',     source: 'name',    editable: true,  widthPct: 12 },
   { label: '数量',         source: 'meta',    editable: true,  widthPct: 5 },
+  { label: '可调用数量',   source: 'spare_available_qty', editable: false, widthPct: 6 },
   { label: '生产状态',     source: 'production_status', editable: false, widthPct: 7 },
   { label: '发货状态',     source: 'shipment_status', editable: false, widthPct: 7 },
   { label: '销售',         source: 'meta',    editable: true,  widthPct: 6 },
@@ -227,6 +228,7 @@ function computeDerived(row: OverviewRow, kind: string): string {
 
 // 模板列的显示值
 function templateCellValue(row: OverviewRow, col: OverviewTplCol): string {
+  if (col.source === 'spare_available_qty') return String(row.spare_available_qty ?? '')
   if (col.source === 'code') return row.code || ''
   if (col.source === 'name') return row.name || ''
   if (col.source === 'production_status' || col.source === 'shipment_status') return row[col.source]
@@ -279,6 +281,7 @@ function isTplCellEditable(col: OverviewTplCol, row?: OverviewRow): boolean {
 }
 // 列可见性：可填写列按字段权限隐藏；系统/派生列（无权限字段）始终可见
 function tplColViewable(col: OverviewTplCol): boolean {
+  if (col.source === 'spare_available_qty') return projectKind.value === 'spare'
   const fid = tplFieldId(col.label)
   if (fid == null) return true
   return myPerms.value[String(fid)]?.can_view !== false
@@ -317,16 +320,8 @@ async function saveEditTpl(row: OverviewRow, col: OverviewTplCol) {
       const idx = rows.value.findIndex(r => r.id === row.id)
       if (idx >= 0) rows.value[idx] = { ...rows.value[idx], name: newVal }
     } else if (col.source === 'meta') {
-      // is_overview=true → 后端存到 __o__<label>（一览独立 key）
-      await projectsApi.updateHeaderCell(row.id, col.label, newVal || null, true)
-      const idx = rows.value.findIndex(r => r.id === row.id)
-      if (idx >= 0) {
-        const extra = { ...rows.value[idx].extra }
-        const key = `${OVERVIEW_PREFIX}${col.label}`
-        if (!newVal) delete extra[key]
-        else extra[key] = newVal
-        rows.value[idx] = { ...rows.value[idx], extra }
-      }
+      await applyTplMeta(row, col, newVal)
+      if (row.is_spare && col.label === '数量') await load()
     }
     ElMessage.success('已保存')
   } catch (e: any) {
@@ -363,10 +358,14 @@ async function onFillCommitOv(colLabel: string, startIdx: number, endIdx: number
   }
   if (!targets.length) return
   try {
-    await Promise.all(targets.map(r => applyTplMeta(r, col, val)))
+    const results = await Promise.allSettled(targets.map(r => applyTplMeta(r, col, val)))
+    const failure = results.find(r => r.status === 'rejected')
+    if (failure?.status === 'rejected') throw failure.reason
     ElMessage.success(`已向下填充 ${targets.length} 个单元格`)
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.detail || '填充失败')
+  } finally {
+    if (col.label === '数量' && targets.some(r => r.is_spare)) await load()
   }
 }
 const { beginFill, isInRange } = useDragFill(onFillCommitOv)

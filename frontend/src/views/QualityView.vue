@@ -3,6 +3,8 @@ import { computed, onMounted, ref } from 'vue'
 import { Search } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { qualityApi, type QualityTask } from '@/api/quality'
+import { downloadAttachment } from '@/api/orders'
+import { useAuthStore } from '@/stores/auth'
 import PageRefresh from '@/components/PageRefresh.vue'
 import { fmtDateTime } from '@/utils/format'
 
@@ -11,6 +13,9 @@ const loading = ref(false)
 const savingId = ref<number | null>(null)
 const showDone = ref(false)
 const keyword = ref('')
+const auth = useAuthStore()
+const reportInput = ref<HTMLInputElement>()
+let uploadTaskId: number | null = null
 const pendingCount = computed(() => tasks.value.filter(task => !task.quality_done_at).length)
 const visibleTasks = computed(() => {
   const q = keyword.value.trim().toLowerCase()
@@ -29,17 +34,45 @@ async function load() {
   }
 }
 
-async function toggleDone(task: QualityTask) {
-  savingId.value = task.task_id
+async function changeTask(taskId: number, action: () => Promise<string>) {
+  if (savingId.value !== null) return
+  savingId.value = taskId
   try {
-    const res = await qualityApi.setDone(task.task_id, !task.quality_done_at)
-    ElMessage.success(res.message)
-    await load()
+    ElMessage.success(await action())
   } catch {
-    // HTTP 拦截器展示操作失败原因。
+    // HTTP 拦截器展示操作失败原因，刷新以同步其他质检员的操作。
   } finally {
-    savingId.value = null
+    try { await load() } finally { savingId.value = null }
   }
+}
+
+function toggleDone(task: QualityTask) {
+  return changeTask(task.task_id, async () =>
+    (await qualityApi.setDone(task.task_id, !task.quality_done_at)).message)
+}
+
+function chooseReport(task: QualityTask) {
+  uploadTaskId = task.task_id
+  reportInput.value?.click()
+}
+
+function uploadReport(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  const taskId = uploadTaskId
+  input.value = ''
+  if (!file || taskId === null) return
+  return changeTask(taskId, async () => {
+    await qualityApi.uploadReport(taskId, file)
+    return '质检验收单已上传'
+  })
+}
+
+function removeReport(taskId: number, reportId: number) {
+  return changeTask(taskId, async () => {
+    await qualityApi.removeReport(reportId)
+    return '质检验收单已移除'
+  })
 }
 
 onMounted(load)
@@ -53,6 +86,7 @@ onMounted(load)
       <PageRefresh :load="load" />
     </div>
     <el-card v-loading="loading">
+      <input ref="reportInput" type="file" hidden @change="uploadReport" />
       <div class="quality-filters">
         <el-radio-group v-model="showDone">
           <el-radio-button :value="false">待质检（{{ pendingCount }}）</el-radio-button>
@@ -71,10 +105,28 @@ onMounted(load)
           <template #default="{ row }">{{ fmtDateTime(row.quality_done_at, '—', 'Asia/Shanghai') }}</template>
         </el-table-column>
         <el-table-column v-if="showDone" prop="quality_done_by" label="质检人" min-width="100" />
+        <el-table-column label="质检验收单" min-width="200">
+          <template #default="{ row }">
+            <div v-for="report in row.reports" :key="report.id" class="report-file">
+              <el-button text type="primary" size="small" :title="report.name"
+                         @click="downloadAttachment(report)">{{ report.name }}</el-button>
+              <el-popconfirm v-if="!showDone && (auth.isAdmin || auth.user?.id === report.uploaded_by)"
+                             title="移除这份验收单？" @confirm="removeReport(row.task_id, report.id)">
+                <template #reference>
+                  <el-button link size="small" type="danger" :disabled="savingId !== null">移除</el-button>
+                </template>
+              </el-popconfirm>
+            </div>
+            <el-button v-if="!showDone" link type="primary" :disabled="savingId !== null"
+                       @click="chooseReport(row)">上传验收单</el-button>
+            <span v-else-if="!row.reports?.length">未上传</span>
+          </template>
+        </el-table-column>
         <el-table-column label="操作" width="132" align="center">
           <template #default="{ row }">
             <el-button :type="showDone ? 'default' : 'primary'" size="small"
-                       :loading="savingId === row.task_id" :disabled="savingId !== null"
+                       :loading="savingId === row.task_id" :disabled="savingId !== null || (!showDone && !row.reports?.length)"
+                       :title="!showDone && !row.reports?.length ? '请先上传本次质检验收单' : undefined"
                        @click="toggleDone(row)">{{ showDone ? '撤销完成' : '质检完成' }}</el-button>
           </template>
         </el-table-column>
@@ -84,6 +136,9 @@ onMounted(load)
 </template>
 
 <style scoped>
+.report-file { display: flex; align-items: center; gap: 6px; }
+.report-file .el-button:first-child { min-width: 0; padding-inline: 0; }
+.report-file .el-button:first-child :deep(span) { overflow: hidden; text-overflow: ellipsis; }
 .quality-filters {
   display: flex;
   flex-wrap: wrap;

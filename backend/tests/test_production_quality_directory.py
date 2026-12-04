@@ -120,6 +120,14 @@ async def main():
             assert row["device_countdown_days"] == 7
 
         quality_path = f"/api/quality/tasks/{tasks['assembly'].id}/done"
+        async def upload_report(task_id, who=inspector, content=b"%PDF-1.4\nquality acceptance"):
+            return await client.post("/api/attachments", headers=who,
+                                     data={"biz_type": "quality_report", "biz_id": task_id,
+                                           "project_id": spare.id, "kind": "previous"},
+                                     files={"file": ("质检验收单.pdf", content, "application/pdf")})
+
+        task_id = tasks["assembly"].id
+        assert (await upload_report(task_id)).status_code == 404
         assert (await client.post(quality_path, headers=inspector, json={"done": True})).status_code == 404
         if engine.dialect.name == "postgresql":
             await asyncio.gather(finish_assembly(True), finish_assembly(True))
@@ -129,6 +137,55 @@ async def main():
         assert project.code in await quality_tasks()
         assert (await overview())[project.code]["production_status"] == "待质检"
         assert (await client.post(quality_path, headers=assembler, json={"done": True})).status_code == 403
+        assert (await upload_report(task_id, who=assembler)).status_code == 403
+        assert (await upload_report(task_id, content=b"")).status_code == 400
+        assert (await upload_report(tasks["sealing"].id)).status_code == 404
+
+        legacy_task_id = (await quality_tasks())[unshipped.code]["task_id"]
+        async with SessionLocal() as db:
+            legacy_task = await db.get(models.ProduceGroupTask, legacy_task_id)
+            legacy_task.quality_done_at = upload
+            await db.commit()
+        historical = (await quality_tasks())[unshipped.code]
+        assert historical["quality_done_at"] and historical["reports"] == []
+        legacy_path = f"/quality/tasks/{legacy_task_id}/done"
+        await request("POST", legacy_path, headers=inspector, json={"done": True})
+        await request("POST", legacy_path, headers=inspector, json={"done": False})
+        assert (await upload_report(legacy_task_id)).status_code == 200
+        await request("POST", "/attachments", headers=inspector, data={"biz_type": "misc", "biz_id": task_id},
+                      files={"file": ("其他任务资料.pdf", b"other", "application/pdf")})
+        denied = await client.post(quality_path, headers=inspector, json={"done": True})
+        assert denied.status_code == 409 and "请先上传" in denied.json()["detail"]
+        assert not (await quality_tasks())[project.code]["reports"]
+        uploaded = await upload_report(task_id)
+        assert uploaded.status_code == 200, uploaded.text
+        report = uploaded.json()
+        assert report["project_id"] == project.id and report["kind"] is None
+        report_url = f"/api/attachments/{report['id']}"
+        entries = (await quality_tasks())[project.code]["reports"]
+        assert entries == [{"id": report["id"], "name": "质检验收单.pdf", "uploaded_by": inspector_id}]
+        assert (await client.get(report_url + "/download", headers=inspector)).content == b"%PDF-1.4\nquality acceptance"
+        assert (await client.get(report_url + "/download", headers=assembler)).status_code == 403
+        assert (await client.post("/api/attachments/package", headers=assembler,
+                                  json={"attachment_ids": [report["id"]]})).status_code == 403
+        assert (await client.get("/api/attachments", headers=assembler,
+                                 params={"biz_type": "quality_report", "biz_id": task_id})).status_code == 403
+        assert (await client.get("/api/attachments", headers=inspector,
+                                 params={"biz_type": "quality_report"})).status_code == 404
+        assert (await client.delete(report_url, headers=assembler)).status_code == 403
+
+        # 并发撤下最后一份单和提交完成，只能有一个成功。
+        finish, remove = await asyncio.gather(
+            client.post(quality_path, headers=inspector, json={"done": True}),
+            client.delete(report_url, headers=inspector))
+        assert sorted([finish.status_code, remove.status_code]) == [200, 409], (finish.text, remove.text)
+        snapshot = (await quality_tasks())[project.code]
+        assert bool(snapshot["reports"]) == bool(snapshot["quality_done_at"])
+        if snapshot["quality_done_at"]:
+            await request("POST", quality_path.removeprefix("/api"), headers=inspector, json={"done": False})
+        else:
+            report = (await upload_report(task_id)).json()
+            report_url = f"/api/attachments/{report['id']}"
         async with SessionLocal() as db:
             count = await db.scalar(select(func.count(models.Message.id)).where(
                 models.Message.to_user_id == inspector_id, models.Message.biz_type == "quality_task",
@@ -145,6 +202,8 @@ async def main():
             assert (row["production_status"], row["shipment_status"], row["status"]) == ("已完成", "未发货", "进行中")
 
         await complete_quality()
+        assert (await upload_report(task_id)).status_code == 409
+        assert (await client.delete(report_url, headers=admin)).status_code == 409
         result = await client.post(quality_path, headers=inspector, json={"done": False})
         assert result.status_code == 200
         assert (await overview())[project.code]["production_status"] == "待质检"
@@ -154,6 +213,21 @@ async def main():
         assert (await overview())[project.code]["production_status"] == "进行中"
         await finish_assembly(True)
         assert (await quality_tasks())[project.code]["quality_done_at"] is None
+        assert not (await quality_tasks())[project.code]["reports"]
+        assert (await client.post(quality_path, headers=inspector, json={"done": True})).status_code == 409
+        assert (await client.get(report_url + "/download", headers=inspector)).status_code == 200
+        assert (await client.delete(report_url, headers=inspector)).status_code == 409
+        assert (await upload_report(task_id)).status_code == 200
+        # 装配撤回与质检提交同时发生时，撤回的任务不能保留完成时间/质检人。
+        _, concurrent_finish = await asyncio.gather(
+            finish_assembly(False), client.post(quality_path, headers=inspector, json={"done": True}))
+        assert concurrent_finish.status_code in (200, 404)
+        async with SessionLocal() as db:
+            withdrawn = await db.get(models.ProduceGroupTask, task_id)
+            assert not withdrawn.quality_queued and withdrawn.quality_done_at is None and withdrawn.quality_done_by is None
+        await finish_assembly(True)
+        assert not (await quality_tasks())[project.code]["reports"]
+        assert (await upload_report(task_id)).status_code == 200
         await complete_quality()
         for group in ("sheetmetal", "sealing"):
             await request("POST", f"/produce/group/{tasks[group].id}/done", headers=admin, json={"done": True})

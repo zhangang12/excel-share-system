@@ -5,7 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Stamp, Download, Check, ChatLineSquare, Clock, Paperclip, Document, Close, MoreFilled, Operation, UploadFilled, DocumentCopy, CircleClose, Select, EditPen } from '@element-plus/icons-vue'
 import { http } from '@/api'
 import { useAuthStore } from '@/stores/auth'
-import { salesApi, fmtMoney, type SalesLedgerRow, type SalesLedgerTotals } from '@/api/sales'
+import { salesApi, fmtMoney, type SalesLedgerRow, type SalesLedgerTotals, type SalesSpareOption } from '@/api/sales'
 import { downloadAttachment, ordersApi } from '@/api/orders'
 import { projectsApi } from '@/api/projects'
 import { moneyParser } from '@/utils/money'   // 🆕 金额审计：粘贴 "1,280,000" 不再被截成 1
@@ -191,6 +191,7 @@ const ordering = ref(false)
 const openingOrder = ref(false)
 const orderForm = reactive({
   code: '', name: '', qty: 1, unit: '台', customer: '', cust_type: '经销商', contract: '有',
+  spare_project_id: null as number | null, spare_qty: 0,
   amount: 0, tax_rate: '13%', prepay: 0, prepay_note: '', before_ship: 0, before_ship_note: '',
   ship_receivable: 0,
   balance: 0, balance_date: '', depts: ['design', 'electric', 'produce'], req_text: '',
@@ -207,6 +208,42 @@ async function onYearChange() {
 }
 // draftEditLid: null=新建下单；有值=修改被退回的草稿(走 draft-resubmit)
 const draftEditLid = ref<number | null>(null)
+const spareOptions = ref<SalesSpareOption[]>([])
+const spareLoading = ref(false)
+const spareLoadFailed = ref(false)
+const lastSpareLabel = ref('')
+let autoEquipmentName = ''
+const selectedSpare = computed(() => spareOptions.value.find(s => s.project_id === orderForm.spare_project_id))
+let spareRequest = 0
+async function loadSpares() {
+  const request = ++spareRequest
+  spareOptions.value = []
+  spareLoadFailed.value = false
+  spareLoading.value = true
+  try {
+    const options = await salesApi.spareOptions(draftEditLid.value)
+    if (request === spareRequest) spareOptions.value = options
+  } catch {
+    if (request === spareRequest) spareLoadFailed.value = true
+  } finally {
+    if (request === spareRequest) spareLoading.value = false
+  }
+}
+function chooseSpare() {
+  const spare = selectedSpare.value
+  orderForm.spare_qty = spare ? 1 : 0
+  lastSpareLabel.value = spare ? `${spare.code} · ${spare.name}` : ''
+  if (spare) {
+    orderForm.unit = spare.unit
+    if (!orderForm.name.trim() || orderForm.name === autoEquipmentName) {
+      orderForm.name = spare.name
+      autoEquipmentName = spare.name
+    }
+  } else {
+    orderForm.spare_project_id = null
+    autoEquipmentName = ''
+  }
+}
 async function openOrder() {
   openingOrder.value = true
   try {
@@ -217,11 +254,15 @@ async function openOrder() {
     draftEditLid.value = null
     Object.assign(orderForm, {
       code: suggested, name: '', qty: 1, unit: '台', customer: '', cust_type: '经销商', contract: '有',
+      spare_project_id: null, spare_qty: 0,
       amount: 0, tax_rate: '13%', prepay: 0, prepay_note: '', before_ship: 0, before_ship_note: '',
       ship_receivable: 0,
       balance: 0, balance_date: '', depts: ['design', 'electric', 'produce'], req_text: '',
       receiver: { name: '', company: '', phone: '', addr: '' },
     })
+    lastSpareLabel.value = ''
+    autoEquipmentName = ''
+    void loadSpares()
     orderFiles.value = []
     orderVisible.value = true
   } finally {
@@ -234,15 +275,19 @@ function openDraftEdit(r: SalesLedgerRow) {
   const po: any = r.pending_order || {}
   Object.assign(orderForm, {
     code: r.code, name: r.name, qty: r.qty || 1, unit: r.unit || '台',
+    spare_project_id: r.spare_project_id ?? null, spare_qty: r.spare_qty ?? 0,
     customer: r.customer || '', cust_type: r.cust_type || '经销商',
     contract: r.contract || '有', amount: r.amount || 0,
     tax_rate: r.tax_rate === '/' ? '0' : (r.tax_rate || '13%'),
     prepay: r.prepay || 0, prepay_note: '', before_ship: r.before_ship || 0, before_ship_note: '',
     ship_receivable: r.ship_receivable || 0, balance: r.balance || 0, balance_date: r.balance_date || '',
-    depts: (po.depts && po.depts.length) ? po.depts : ['design'],
+    depts: Array.isArray(po.depts) ? [...po.depts] : ['design'],
     req_text: po.req_text || '',
     receiver: { name: po.receiver?.name || '', company: po.receiver?.company || '', phone: po.receiver?.phone || '', addr: po.receiver?.addr || '' },
   })
+  lastSpareLabel.value = [r.spare_code, r.spare_name].filter(Boolean).join(' · ')
+  autoEquipmentName = ''
+  void loadSpares()
   orderFiles.value = []
   orderVisible.value = true
 }
@@ -295,6 +340,15 @@ async function autofillReceiverByCustomer() {
 async function submitOrder() {
   if (!orderForm.code.trim()) { ElMessage.warning('请填写项目编号'); return }
   if (!orderForm.name.trim()) { ElMessage.warning('请填写设备名称'); return }
+  if (orderForm.spare_project_id) {
+    if (spareLoading.value || spareLoadFailed.value) { ElMessage.warning('请先刷新备机余量'); return }
+    const spare = selectedSpare.value
+    if (!spare) { ElMessage.warning('所选备机已不可调用，请重新选择或清除'); return }
+    if (!Number.isInteger(orderForm.spare_qty) || orderForm.spare_qty < 1 ||
+        orderForm.spare_qty > spare.available_qty || orderForm.spare_qty > orderForm.qty) {
+      ElMessage.warning('调用数量须为正整数，且不能超过备机余量和订单数量'); return
+    }
+  }
   ordering.value = true
   try {
     // 🆕 修改被退回的草稿 → 重新提交审批
@@ -311,8 +365,7 @@ async function submitOrder() {
       return
     }
     const r = await salesApi.createOrder({ ...orderForm })
-    // order_ids 为空 = 命中下单审批开关，进入"待主管审批"（尚未创建各部门任务）
-    if (!r.order_ids || r.order_ids.length === 0) {
+    if (r.order_state === 'pending') {
       if (orderFiles.value.length && r.ledger_id) {
         // 🆕 下单资料暂存，审批通过后自动转挂各部门任务单
         try {
@@ -324,6 +377,9 @@ async function submitOrder() {
       } else {
         ElMessage.success(`下单已提交（${r.code}），等待销售主管审批`)
       }
+    } else if (!r.order_ids.length) {
+      if (orderFiles.value.length) ElMessage.warning(`调货单 ${r.code} 已生效，已生成发货待办。未选派往部门，下单资料未上传。`)
+      else ElMessage.success(`调货单 ${r.code} 已生效，已生成发货待办`)
     } else if (orderFiles.value.length) {
       // 🆕 下单资料随附：传到每个生成的部门任务单(order_input)，接单负责人即可见
       const files = orderFiles.value.slice()
@@ -338,6 +394,9 @@ async function submitOrder() {
     }
     orderVisible.value = false
     await load()
+  } catch (err: any) {
+    // 另一张单可能抢先占用余量；保留销售已填内容，刷新可选备机供重新提交。
+    if (err?.response?.status === 409 && orderForm.spare_project_id) await loadSpares()
   } finally {
     ordering.value = false
   }
@@ -911,6 +970,7 @@ async function openReport() {
               <el-tag size="small" type="danger" effect="dark" round style="margin-left:6px; cursor:pointer"
                       @click.stop="openEdit(row)">待修订</el-tag>
             </el-tooltip>
+            <div v-if="row.spare_project_id" class="spare-source">备机 {{ row.spare_code }} · {{ row.spare_qty }} {{ row.spare_unit }}</div>
           </template>
         </el-table-column>
         <el-table-column prop="customer" label="客户单位" :min-width="cw(130, 90)" show-overflow-tooltip>
@@ -1146,9 +1206,32 @@ async function openReport() {
           </el-form-item>
           <el-form-item label="数量" style="flex: 0 0 150px">
             <el-input-number v-model="orderForm.qty" :min="1" :controls="false" style="width: 80px" />
-            <el-select v-model="orderForm.unit" style="width: 64px; margin-left: 6px">
+            <el-select v-model="orderForm.unit" :disabled="!!orderForm.spare_project_id" style="width: 64px; margin-left: 6px">
               <el-option label="台" value="台" /><el-option label="套" value="套" />
             </el-select>
+          </el-form-item>
+        </div>
+        <div class="fsec">备机调用 <span class="muted">（选填）</span></div>
+        <div class="frow">
+          <el-form-item label="备机编号" style="flex: 2">
+            <el-select v-model="orderForm.spare_project_id" filterable clearable style="width: 100%"
+                       :loading="spareLoading" :disabled="!orderForm.spare_project_id && !spareOptions.length"
+                       :placeholder="spareLoading ? '正在读取备机余量' : spareLoadFailed ? '读取备机失败' : spareOptions.length ? '选择已下单的备机' : '暂无可调用的备机'"
+                       @change="chooseSpare">
+              <el-option v-if="orderForm.spare_project_id && !selectedSpare" :value="orderForm.spare_project_id"
+                         :label="lastSpareLabel || '原选备机'" disabled />
+              <el-option v-for="spare in spareOptions" :key="spare.project_id" :value="spare.project_id"
+                         :label="`${spare.code} · ${spare.name}（可调 ${spare.available_qty} ${spare.unit}）`" />
+            </el-select>
+            <el-button v-if="spareLoadFailed" link type="primary" @click="loadSpares">重新读取余量</el-button>
+            <span v-else-if="orderForm.spare_project_id && !spareLoading && !selectedSpare" class="spare-warning">该备机已不可调用，请重新选择或清除。</span>
+          </el-form-item>
+          <el-form-item v-if="selectedSpare" label="调用数量" style="flex: 1">
+            <el-input-number v-model="orderForm.spare_qty" :min="1" :max="Math.min(selectedSpare.available_qty, orderForm.qty || 1)"
+                             :precision="0" controls-position="right" aria-label="调用数量" style="width: 100%">
+              <template #suffix>{{ selectedSpare.unit }}</template>
+            </el-input-number>
+            <span class="spare-source">当前可用 {{ selectedSpare.available_qty }} {{ selectedSpare.unit }}，提交后剩 {{ selectedSpare.available_qty - (orderForm.spare_qty || 0) }} {{ selectedSpare.unit }}</span>
           </el-form-item>
         </div>
         <div class="fsec">🤝 客户与合同</div>
@@ -1569,7 +1652,12 @@ async function openReport() {
       <EmptyHint v-if="!orderApprovalRows.length" text="暂无待审批的下单" size="sm" />
       <el-table show-overflow-tooltip v-else :data="orderApprovalRows" stripe style="width: 100%">
         <el-table-column prop="code" label="项目编号" width="110" />
-        <el-table-column prop="name" label="设备名称" min-width="150" show-overflow-tooltip />
+        <el-table-column prop="name" label="设备名称" min-width="150" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.name }}
+            <div v-if="row.spare_project_id" class="spare-source">备机 {{ row.spare_code }} · {{ row.spare_qty }} {{ row.spare_unit }}</div>
+          </template>
+        </el-table-column>
         <el-table-column label="客户" min-width="140" show-overflow-tooltip>
           <template #default="{ row }">{{ row.customer || '—' }}</template>
         </el-table-column>
@@ -1596,6 +1684,9 @@ async function openReport() {
 <style scoped>
 .filter-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .muted { color: var(--el-text-color-secondary); font-size: 13px; }
+.spare-source, .spare-warning { font-size: 12px; line-height: 1.6; }
+.spare-source { color: var(--el-text-color-secondary); }
+.spare-warning { color: var(--el-color-warning-dark-2); }
 .code { color: var(--primary, #2563eb); white-space: nowrap; }
 .edit-code-btn { cursor: pointer; color: var(--el-text-color-secondary); margin-left: 4px; vertical-align: -2px; font-size: 13px; }
 .edit-code-btn:hover { color: var(--primary, #2563eb); }

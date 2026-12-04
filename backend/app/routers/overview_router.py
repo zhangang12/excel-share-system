@@ -1,6 +1,6 @@
 """项目一览：跨项目的总览表"""
 import json
-import tempfile
+from io import BytesIO
 from datetime import datetime, date
 from pathlib import Path
 from typing import List, Any, Literal, Optional
@@ -14,6 +14,7 @@ from ..database import get_db
 from .. import models, schemas
 from ..data_migration import _is_spare
 from ..production_quality import quality_queue_conditions
+from ..spare_calls import available_spares, lock_project, validate_spare_total
 from .ws_router import broadcast_cell_changed
 from ..deps import (
     get_current_user, require_admin, require_admin_or_manager, require_not_viewer,
@@ -70,6 +71,7 @@ async def _directory_rows(db: AsyncSession, projects: list[models.Project]) -> l
         ).distinct())
         closed.difference_update(with_tasks)
 
+    spares = await available_spares(db, projects, shipped_ids=shipped)
     rows = []
     for p in projects:
         production = "进行中"
@@ -83,7 +85,8 @@ async def _directory_rows(db: AsyncSession, projects: list[models.Project]) -> l
             id=p.id, code=p.code, name=p.name, status=p.status,
             production_status=production,
             shipment_status="已发货" if p.id in shipped else "未发货",
-            is_spare=_is_spare(p),
+            is_spare=p.id in spares,
+            spare_available_qty=spares[p.id].available_qty if p.id in spares else None,
             description=p.description, manager_id=p.manager_id,
             manager_name=(p.manager.full_name or p.manager.username) if p.manager else None,
             extra=p.extra or {}, updated_at=p.updated_at,
@@ -218,7 +221,6 @@ async def export_overview(
     db: AsyncSession = Depends(get_db),
 ):
     """导出项目一览为 .xlsx（按当前用户可见范围）"""
-    from io import BytesIO
     from urllib.parse import quote
     from openpyxl import Workbook
     from ..deps import ensure_can_export
@@ -239,10 +241,15 @@ async def export_overview(
     ws = wb.active
     ws.title = "备机目录" if project_kind == "spare" else "项目目录"
     status_headers = ["生产状态", "发货状态"] if project_kind else ["状态"]
-    ws.append(["项目编号", "项目名称", *status_headers, "项目经理"] + [f.name for f in fields])
+    headers = ["项目编号", "项目名称", *status_headers, "项目经理"]
+    if project_kind == "spare":
+        headers.append("可调用数量")
+    ws.append(headers + [f.name for f in fields])
     for p in await _directory_rows(db, projects):
         statuses = [p.production_status, p.shipment_status] if project_kind else [p.status]
         row = [p.code, p.name, *statuses, p.manager_name or ""]
+        if project_kind == "spare":
+            row.append(p.spare_available_qty)
         for f in fields:
             v = p.extra.get(str(f.id))
             if project_kind:
@@ -331,29 +338,16 @@ async def import_overview(
     if suffix not in (".xlsx", ".xlsm", ".xls"):
         raise HTTPException(400, "仅支持 .xlsx/.xlsm/.xls")
     content = await file.read()
-    tmp = Path(tempfile.gettempdir()) / f"_ovw_{file.filename}"
-    tmp.write_bytes(content)
 
     # 解析（沿用 excel_router 的逻辑）
     sheets: list[tuple[str, list[str], list[list[Any]]]] = []
-    # ===== 全量替换：清空所有项目 extra 中的 __o__ 前缀 key（仅一览数据）
-    # 不动 __h__ 前缀（项目详情头表数据）和 OverviewField 旧自定义列
-    pall = await db.execute(select(models.Project))
-    for _p in pall.scalars().all():
-        if _p.extra:
-            cleaned = {k: v for k, v in _p.extra.items()
-                       if not (isinstance(k, str) and k.startswith(OVERVIEW_KEY_PREFIX))}
-            _p.extra = cleaned
-    await db.flush()
-    # ============================================
-
     try:
         if suffix == ".xls":
             import xlrd
             try:
-                wb = xlrd.open_workbook(str(tmp), formatting_info=False, encoding_override="cp936")
+                wb = xlrd.open_workbook(file_contents=content, formatting_info=False, encoding_override="cp936")
             except Exception:
-                wb = xlrd.open_workbook(str(tmp), formatting_info=False)
+                wb = xlrd.open_workbook(file_contents=content, formatting_info=False)
             for si in range(wb.nsheets):
                 ws = wb.sheet_by_index(si)
                 if ws.nrows < 2: continue
@@ -381,7 +375,7 @@ async def import_overview(
                 sheets.append((ws.name, headers, rows))
         else:
             from openpyxl import load_workbook
-            wb = load_workbook(tmp, data_only=True)
+            wb = load_workbook(BytesIO(content), data_only=True)
             for sn in wb.sheetnames:
                 ws = wb[sn]
                 all_rows = list(ws.iter_rows(values_only=True))
@@ -402,6 +396,26 @@ async def import_overview(
                 sheets.append((sn, headers, rows))
     except Exception as e:
         raise HTTPException(400, f"解析失败：{e}")
+
+    # ===== 全量替换：清空所有项目 extra 中的 __o__ 前缀 key（仅一览数据）
+    # 不动 __h__ 前缀（项目详情头表数据）和 OverviewField 旧自定义列
+    spare_updates: dict[int, tuple[models.Project, dict]] = {}
+    spare_quantity_keys = {f"{OVERVIEW_KEY_PREFIX}数量", f"{HEADER_KEY_PREFIX}数量"}
+    pall = await db.execute(select(models.Project).order_by(models.Project.id))
+    for _p in pall.scalars().all():
+        if _p.extra:
+            if _is_spare(_p):
+                # 旧表可能省略备机或数量列。只有明确导入的数量才覆盖原下单量。
+                _p = await lock_project(db, _p.id)
+                cleaned = {k: v for k, v in _p.extra.items()
+                           if not k.startswith(OVERVIEW_KEY_PREFIX) or k in spare_quantity_keys}
+                cleaned["__spare__"] = True
+                spare_updates[_p.id] = (_p, cleaned)
+                continue
+            cleaned = {k: v for k, v in _p.extra.items()
+                       if not (isinstance(k, str) and k.startswith(OVERVIEW_KEY_PREFIX))}
+            _p.extra = cleaned
+    await db.flush()
 
     total_create = 0
     total_update = 0
@@ -470,6 +484,7 @@ async def import_overview(
             res = await db.execute(select(models.Project).where(models.Project.code == code))
             p = res.scalar_one_or_none()
             if not p:
+                extra = {}
                 p = models.Project(
                     code=code, name=pname or code,
                     status=row_status,
@@ -480,6 +495,7 @@ async def import_overview(
                 touched_pids.add(p.id)
                 total_create += 1
             else:
+                extra = dict(spare_updates[p.id][1] if p.id in spare_updates else p.extra or {})
                 # 首次在本次导入中遇到 → 清空 __o__* + 一览映射到的 __h__* key
                 # （覆盖语义；保留无映射的 __h__ key，如项目详情专有的"数量/制表日期"）
                 if p.id not in touched_pids:
@@ -487,13 +503,12 @@ async def import_overview(
                         f"{HEADER_KEY_PREFIX}{alias}"
                         for alias in OVERVIEW_HEADER_ALIAS.values()
                     }
-                    cleaned = {
-                        k: v for k, v in (p.extra or {}).items()
-                        if not (isinstance(k, str) and (
+                    extra = {
+                        k: v for k, v in extra.items()
+                        if (p.id in spare_updates and k in spare_quantity_keys) or not (isinstance(k, str) and (
                             k.startswith(OVERVIEW_KEY_PREFIX) or k in h_keys_to_clear
                         ))
                     }
-                    p.extra = cleaned
                     touched_pids.add(p.id)
                     total_update += 1
                 if pname:
@@ -502,7 +517,6 @@ async def import_overview(
                     p.status = row_status
 
             # 按 col_to_meta 填 __o__<label>，同时同步到 __h__<alias>
-            extra = dict(p.extra or {})
             for ci, meta_label in col_to_meta.items():
                 if ci >= len(row):
                     continue
@@ -527,8 +541,15 @@ async def import_overview(
                     if h_storage_key:
                         extra[h_storage_key] = normalized  # 同步到项目详情
                     total_filled_cells += 1
-            p.extra = extra
+            if p.id in spare_updates:
+                spare_updates[p.id] = (p, extra)
+            else:
+                p.extra = extra
 
+    # 同一编号可能分布在多个工作表，合并完整后再校验数量。
+    for p, extra in spare_updates.values():
+        await validate_spare_total(db, p, extra)
+        p.extra = extra
     await db.commit()
     return schemas.Msg(
         message=(

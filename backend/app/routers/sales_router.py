@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, or_, func
 
 from ..database import get_db
+from ..spare_calls import available_spares, lock_sales_ledger, set_order_spare
 from .. import models, schemas
 from ..deps import get_current_user, require_roles
 from ..notify import push_message
@@ -78,8 +79,12 @@ def _ledger_sort_key(l: "models.SalesLedger"):
     return code_sort_key(l.project.code if l.project else "")
 
 
-async def _ledger_or_404(db: AsyncSession, lid: int) -> models.SalesLedger:
-    res = await db.execute(select(models.SalesLedger).where(models.SalesLedger.id == lid))
+async def _ledger_or_404(db: AsyncSession, lid: int, *, lock=False) -> models.SalesLedger:
+    ledger = models.SalesLedger
+    stmt = select(ledger).where(ledger.id == lid)
+    if lock:
+        await lock_sales_ledger(db, lid)
+    res = await db.execute(stmt)
     led = res.scalar_one_or_none()
     if not led:
         raise HTTPException(404, "台账行不存在")
@@ -109,6 +114,27 @@ def _qty_str(qty, unit) -> str:
     if n < 1:
         n = 1
     return f"{n}{u}"
+
+
+@router.get("/spare-options", response_model=list[schemas.SpareOption])
+async def list_spare_options(
+    ledger_id: Optional[int] = None,
+    current: models.User = Depends(require_roles("sales", "sales_lead")),
+    db: AsyncSession = Depends(get_db),
+):
+    if ledger_id is not None:
+        led = await _ledger_or_404(db, ledger_id)
+        if not _all_view(current) and led.sales_uid != current.id:
+            raise HTTPException(403, "只能查看本人订单的可调用备机")
+        if led.project.is_deleted or led.order_state not in ("draft", "pending"):
+            raise HTTPException(409, "只有待审批或已退回的订单可重新选择备机")
+    project = models.Project
+    # 销售共同使用的备机池只返回设备标识和余量，普通销售项目和详单均不出现在此接口。
+    projects = (await db.execute(select(project.id, project.code, project.name, project.extra,
+                                        project.status, project.is_deleted)
+                                 .where(project.is_deleted.is_(False)).order_by(project.code.desc()))).all()
+    options = await available_spares(db, projects, exclude_ledger_id=ledger_id)
+    return [option for option in options.values() if option.available_qty > 0]
 
 
 # ==================== 销售员名单（台账编辑下拉用） ====================
@@ -192,13 +218,24 @@ async def _ledger_rows(db: AsyncSession, ledgers: list[models.SalesLedger]) -> l
         for rr in rres.scalars().all():
             rev_by_pid[rr.project_id] = rr.reason  # id 升序，最后写入=最新一条
 
+    call, source = models.SpareCall, models.Project
+    allocations = {row.ledger_id: row for row in (await db.execute(
+        select(call.ledger_id, call.spare_project_id, call.qty, call.unit, source.code, source.name)
+        .join(source, source.id == call.spare_project_id)
+        .where(call.ledger_id.in_([l.id for l in ledgers]))
+    )).all()}
+
     rows = []
     for l in ledgers:
         p = l.project
         extra = (p.extra or {}) if p else {}
         po = extra.get("__pending_order__") or None  # 🆕 待审批/草稿派单信息(供前端预填)
         _qn, _qu = _parse_qty(extra.get(f"{OVERVIEW_KEY_PREFIX}数量"))
+        allocation = allocations.get(l.id)
         rows.append(schemas.SalesLedgerRow(
+            spare_project_id=allocation.spare_project_id if allocation else None,
+            spare_code=allocation.code if allocation else None, spare_name=allocation.name if allocation else None,
+            spare_qty=allocation.qty if allocation else 0, spare_unit=allocation.unit if allocation else None,
             qty=_qn, unit=_qu,
             order_state=l.order_state,
             order_reject_reason=(po or {}).get("reject_reason") if po else None,
@@ -541,6 +578,9 @@ async def create_sales_order(
         order_type="调货订单" if not depts else "工厂制作订单",
     )
     db.add(led)
+    if data.spare_project_id or data.spare_qty:
+        await db.flush()
+        await set_order_spare(db, led, data)
 
     rcv = data.receiver or schemas.SalesReceiverIn()
     req = data.req_text.strip() or f"（销售下单）{name}"
@@ -562,7 +602,7 @@ async def create_sales_order(
                            biz_type="project", biz_id=p.id)
         await write_audit(db, user=current, action="create_pending", target_type="sales_order",
                           target_id=p.id, detail=f"{code} 待审批 派往{','.join(depts)}")
-        return schemas.SalesOrderOut(project_id=p.id, code=code, order_ids=[], ledger_id=led.id)
+        return schemas.SalesOrderOut(project_id=p.id, code=code, order_ids=[], ledger_id=led.id, order_state="pending")
 
     # 主管/管理层下单：直接生效
     order_ids = await _materialize_order_downstream(
@@ -1358,7 +1398,7 @@ async def void_apply(
     db: AsyncSession = Depends(get_db),
 ):
     """销售员发起订单作废申请（→待负责人审批）；销售负责人/管理层调用则一键直接作废。"""
-    led = await _ledger_or_404(db, lid)
+    led = await _ledger_or_404(db, lid, lock=True)
     if _is_sales(current) and not _all_view(current) and led.sales_uid != current.id:
         raise HTTPException(403, "只能作废自己的订单")
     if led.void_state == "applying":
@@ -1405,7 +1445,7 @@ async def void_approve(
     current: models.User = Depends(require_roles("sales_lead")),
     db: AsyncSession = Depends(get_db),
 ):
-    led = await _ledger_or_404(db, lid)
+    led = await _ledger_or_404(db, lid, lock=True)
     if led.void_state != "applying":
         raise HTTPException(400, "该订单不在待作废审批状态")
     await _assert_voidable(db, led)  # 申请到审批之间状态可能变化，再校验一次
@@ -1419,7 +1459,7 @@ async def void_reject(
     current: models.User = Depends(require_roles("sales_lead")),
     db: AsyncSession = Depends(get_db),
 ):
-    led = await _ledger_or_404(db, lid)
+    led = await _ledger_or_404(db, lid, lock=True)
     if led.void_state != "applying":
         raise HTTPException(400, "该订单不在待作废审批状态")
     led.void_state = None
@@ -1460,7 +1500,9 @@ async def order_approve(
     current: models.User = Depends(require_roles("sales_lead")),
     db: AsyncSession = Depends(get_db),
 ):
-    led = await _ledger_or_404(db, lid)
+    led = await _ledger_or_404(db, lid, lock=True)
+    if led.project.is_deleted:
+        raise HTTPException(409, "订单已作废")
     if led.order_state != "pending":
         raise HTTPException(400, "该下单不在待审批状态")
     p = led.project
@@ -1494,7 +1536,9 @@ async def order_reject(
     current: models.User = Depends(require_roles("sales_lead")),
     db: AsyncSession = Depends(get_db),
 ):
-    led = await _ledger_or_404(db, lid)
+    led = await _ledger_or_404(db, lid, lock=True)
+    if led.project.is_deleted:
+        raise HTTPException(409, "订单已作废")
     if led.order_state != "pending":
         raise HTTPException(400, "该下单不在待审批状态")
     reason = (data.reason or "").strip()
@@ -1523,7 +1567,9 @@ async def order_draft_resubmit(
     db: AsyncSession = Depends(get_db),
 ):
     """销售修改被退回的下单(draft)并重新提交审批(→pending)。也可在 pending 状态下改后再交。"""
-    led = await _ledger_or_404(db, lid)
+    led = await _ledger_or_404(db, lid, lock=True)
+    if led.project.is_deleted:
+        raise HTTPException(409, "订单已作废")
     if led.order_state not in ("draft", "pending"):
         raise HTTPException(400, "仅待审批/已退回的下单可修改重提")
     if _is_sales(current) and not _all_view(current) and led.sales_uid != current.id:
@@ -1536,6 +1582,7 @@ async def order_draft_resubmit(
     depts = [d for d in data.depts if d in DEPTS]
     if data.cust_type not in ("经销商", "终端客户"):
         raise HTTPException(400, "客户分类必须是 经销商/终端客户")
+    await set_order_spare(db, led, data, editing=True)
     if p:
         p.name = name
         _writeback_overview(p, "数量", _qty_str(data.qty, data.unit))  # 🆕 同步一览「数量」
@@ -1571,7 +1618,7 @@ async def order_draft_resubmit(
                        biz_type="project", biz_id=led.project_id)
     await write_audit(db, user=current, action="order_resubmit",
                       target_type="sales_order", target_id=led.project_id)
-    return schemas.SalesOrderOut(project_id=led.project_id, code=p.code if p else "", order_ids=[], ledger_id=led.id)
+    return schemas.SalesOrderOut(project_id=led.project_id, code=p.code if p else "", order_ids=[], ledger_id=led.id, order_state="pending")
 
 
 @router.post("/ledger/{lid}/pending-files", response_model=schemas.Msg)
@@ -1606,7 +1653,7 @@ async def order_discard(
     db: AsyncSession = Depends(get_db),
 ):
     """销售放弃尚未生效的下单(待审批/草稿)→软删项目(无下游任务可清)。"""
-    led = await _ledger_or_404(db, lid)
+    led = await _ledger_or_404(db, lid, lock=True)
     if led.order_state not in ("draft", "pending"):
         raise HTTPException(400, "仅待审批/已退回的下单可放弃")
     if _is_sales(current) and not _all_view(current) and led.sales_uid != current.id:

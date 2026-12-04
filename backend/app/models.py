@@ -1,7 +1,7 @@
 """ORM 模型 - SQLAlchemy 2.0"""
 from datetime import datetime
 from typing import Optional
-from sqlalchemy import String, Text, ForeignKey, DateTime, UniqueConstraint, Boolean, false, func
+from sqlalchemy import String, Text, ForeignKey, DateTime, UniqueConstraint, CheckConstraint, Boolean, false, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON as _BaseJSON
 from sqlalchemy.dialects.postgresql import JSONB
@@ -333,6 +333,17 @@ class SalesLedger(Base):
 
     project: Mapped["Project"] = relationship(lazy="joined")
     sales_user: Mapped[Optional["User"]] = relationship(foreign_keys=[sales_uid], lazy="joined")
+
+
+class SpareCall(Base):
+    """销售订单调用的备机；每个订单只有一条，待审批及生效订单均占用数量。"""
+    __tablename__ = "spare_calls"
+    __table_args__ = (CheckConstraint("qty > 0", name="ck_spare_call_qty"),)
+
+    ledger_id: Mapped[int] = mapped_column(ForeignKey("sales_ledger.id"), primary_key=True)
+    spare_project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
+    qty: Mapped[int] = mapped_column()
+    unit: Mapped[str] = mapped_column(String(8))
 
 
 # ---------- 🆕 发货单（E1 一项目一单；M02 下单时建待发货行，M08 物流看板消费） ----------

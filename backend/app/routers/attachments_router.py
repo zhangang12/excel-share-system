@@ -24,6 +24,7 @@ from .. import models, schemas
 from ..config import settings
 from ..deps import get_current_user
 from ..utils import write_audit
+from .quality_router import authorize_report
 
 router = APIRouter(prefix="/api/attachments", tags=["附件"])
 
@@ -43,6 +44,7 @@ ALLOWED_BIZ_TYPES = {
     "aftersales_invoice",  # 🆕 售后/安装费用清单逐行的发票（财务核对报销时看这个）
     "aftersales_payproof",  # 🆕 反馈#445 没有发票的费用行附的付款记录（转账 / 支付截图）
     "sales_note",  # 🆕 反馈#453 销售台账收款批注的截图/附件（kind=prepay/before_ship/balance）
+    "quality_report",  # 装配交接任务的质检验收单
 }
 
 # 统一允许的扩展名（按业务需要可在端点层再细化）
@@ -81,6 +83,8 @@ async def save_upload(
     if not ext:
         raise HTTPException(400, "不支持的文件类型")
     content = await file.read()
+    if not content and biz_type == "quality_report":
+        raise HTTPException(400, "质检验收单不能为空文件")
     if len(content) > settings.max_upload_size:
         raise HTTPException(413, "文件过大")
     sub = datetime.now(timezone.utc).strftime("%Y%m")
@@ -146,6 +150,13 @@ async def _authorize_sales_note(db: AsyncSession, user: models.User, biz_id: Opt
     return ledger
 
 
+async def _authorize_attachment_read(db: AsyncSession, user: models.User, biz_type: str, biz_id: Optional[int]):
+    if biz_type == "sales_note":
+        await _authorize_sales_note(db, user, biz_id)
+    elif biz_type == "quality_report":
+        await authorize_report(db, user, biz_id)
+
+
 @router.post("", response_model=schemas.AttachmentOut)
 async def upload(
     file: UploadFile = File(...),
@@ -162,6 +173,9 @@ async def upload(
             raise HTTPException(400, "收款批注附件类型无效")
         # 不信任客户端传入的 project_id，始终从已授权台账取值。
         project_id = ledger.project_id
+    elif biz_type == "quality_report":
+        task = await authorize_report(db, current, biz_id, write=True)
+        project_id, kind = task.project_id, None
     a = await save_upload(
         db, file, biz_type=biz_type, biz_id=biz_id, kind=kind,
         project_id=project_id, user=current,
@@ -181,8 +195,7 @@ async def list_attachments(
     _: models.User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if biz_type == "sales_note":
-        await _authorize_sales_note(db, _, biz_id)
+    await _authorize_attachment_read(db, _, biz_type, biz_id)
     q = select(models.Attachment).where(models.Attachment.biz_type == biz_type)
     if biz_id is not None:
         q = q.where(models.Attachment.biz_id == biz_id)
@@ -202,8 +215,7 @@ async def download(
     a = res.scalar_one_or_none()
     if not a:
         raise HTTPException(404, "附件不存在")
-    if a.biz_type == "sales_note":
-        await _authorize_sales_note(db, _, a.biz_id)
+    await _authorize_attachment_read(db, _, a.biz_type, a.biz_id)
     f = Path(settings.files_dir) / a.path
     if not f.is_file():
         raise HTTPException(404, "文件已丢失")
@@ -232,8 +244,7 @@ async def package_attachments(
     res = await db.execute(select(models.Attachment).where(models.Attachment.id.in_(req.attachment_ids)))
     atts = list(res.scalars().all())
     for a in atts:
-        if a.biz_type == "sales_note":
-            await _authorize_sales_note(db, _, a.biz_id)
+        await _authorize_attachment_read(db, _, a.biz_type, a.biz_id)
     buf = io.BytesIO()
     used: set = set()
     n = 0
@@ -273,6 +284,14 @@ async def remove(
         raise HTTPException(404, "附件不存在")
     if a.biz_type == "sales_note":
         await _authorize_sales_note(db, current, a.biz_id)
+    elif a.biz_type == "quality_report":
+        await authorize_report(db, current, a.biz_id, write=True)
+        # 拿到任务锁后重读，装配撤回可能已将这份验收单转为历史记录。
+        a = await db.get(models.Attachment, aid, populate_existing=True)
+        if a is None:
+            raise HTTPException(404, "附件不存在")
+        if a.kind == "previous":
+            raise HTTPException(409, "已撤回交接的历史验收单不可删除")
     is_mgr = current.has_role("admin", "manager")
     if a.biz_type == "sales_note":
         # 销售主管可管理其可见范围内的收款附件，和批注本身的权限保持一致。

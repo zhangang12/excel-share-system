@@ -6,6 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, or_, func, delete as sql_delete, update as sql_update
 
+from ..spare_calls import ensure_spare_can_be_voided, lock_calling_order, lock_project, validate_spare_total
+from ..data_migration import _is_spare
 from ..database import get_db
 from .. import models, schemas
 from ..sheet_templates import SHEET_TEMPLATES, is_date_field, normalize_date_str
@@ -161,6 +163,11 @@ async def soft_delete_project(db: AsyncSession, p: models.Project, *,
     供管理员删除项目、销售订单作废审批通过共用，避免逻辑分叉。
     返回清理计数（含 dept_orders_voided）。
     """
+    if _is_spare(p):
+        p = await lock_project(db, p.id)
+        await ensure_spare_can_be_voided(db, p)
+    else:
+        await lock_calling_order(db, p.id)
     counts = await _purge_project_derived_data(db, [p.id])
     counts["dept_orders_voided"] = await void_open_dept_orders(db, p.id) if void_dept_orders else 0
     p.is_deleted = True
@@ -500,8 +507,10 @@ async def update_project_header_cell(
     """更新项目头表的单个字段（数量 / 销售 / 设计师 / 电器 / 下单日期 / 交货日期 / 制表日期 等）。
     存在 project.extra 的 __h__<key> 下，同项目所有 datasheet 共享。
     """
-    res = await db.execute(select(models.Project).where(models.Project.id == pid))
-    p = res.scalar_one_or_none()
+    if data.key.strip() == "数量":
+        p = await lock_project(db, pid)
+    else:
+        p = await db.get(models.Project, pid)
     if not p or p.is_deleted:
         raise HTTPException(404, "项目不存在")
     if not await user_can_edit_project(db, current, p):
@@ -539,6 +548,8 @@ async def update_project_header_cell(
             h_key = OVERVIEW_HEADER_ALIAS.get(key)
             if h_key:
                 extra[f"{HEADER_KEY_PREFIX}{h_key}"] = normalized_val
+    if key == "数量":
+        await validate_spare_total(db, p, extra)
     p.extra = extra
     await db.commit()
 
@@ -557,11 +568,7 @@ async def void_spare_project(
     db: AsyncSession = Depends(get_db),
 ):
     """作废整台备机，停止未完成的部门任务，保留编号、详单和历史记录。"""
-    from ..data_migration import _is_spare
-
-    p = await db.scalar(
-        select(models.Project).where(models.Project.id == pid).with_for_update(of=models.Project)
-    )
+    p = await lock_project(db, pid)
     if p is None or (p.is_deleted and p.status != "已作废"):
         raise HTTPException(404, "项目不存在")
     if not _is_spare(p):
@@ -583,6 +590,7 @@ async def void_spare_project(
     if sales_record is not None:
         raise HTTPException(409, "该项目有销售业务记录，请从销售部办理订单作废")
 
+    await ensure_spare_can_be_voided(db, p)
     voided = await void_open_dept_orders(db, pid)
     p.status = "已作废"
     p.is_deleted = True

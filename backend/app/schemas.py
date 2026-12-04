@@ -223,7 +223,20 @@ class OrderOptionUser(BaseModel):
 
 
 # ---------- 🆕 销售台账 / 销售下单 ----------
+class SpareOption(BaseModel):
+    project_id: int
+    code: str
+    name: str
+    available_qty: int
+    unit: str
+
+
 class SalesLedgerRow(BaseModel):
+    spare_project_id: Optional[int] = None
+    spare_code: Optional[str] = None
+    spare_name: Optional[str] = None
+    spare_qty: int = 0
+    spare_unit: Optional[str] = None
     id: int
     project_id: int
     code: str
@@ -304,6 +317,8 @@ class SalesReceiverIn(BaseModel):
 
 
 class SalesOrderCreate(BaseModel):
+    spare_project_id: Optional[int] = Field(None, gt=0, strict=True)
+    spare_qty: int = Field(0, ge=0, strict=True)
     code: str = ""                        # 🆕 项目编号：人工输入（取消自动生成）
     code_suffix: str = ""                 # (废弃)编号后缀字母——保留字段兼容，已不用
     name: str = Field(min_length=1, max_length=255)   # 设备名称
@@ -327,6 +342,7 @@ class SalesOrderCreate(BaseModel):
 
 
 class SalesOrderOut(BaseModel):
+    order_state: Optional[str] = None
     project_id: int
     code: str
     order_ids: list[int]
@@ -999,6 +1015,7 @@ class OverviewProjectRow(BaseModel):
     production_status: str = "进行中"
     shipment_status: str = "未发货"
     is_spare: bool = False
+    spare_available_qty: int | None = None
     description: Optional[str] = None
     manager_id: Optional[int] = None
     manager_name: Optional[str] = None

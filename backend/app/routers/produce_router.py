@@ -14,7 +14,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_db
@@ -22,6 +22,7 @@ from .. import models, schemas
 from ..deps import get_current_user, require_roles
 from ..notify import push_message
 from ..overdue import _cn_date, _CN_TZ
+from ..production_quality import current_quality_reports, lock_quality_task_on_sqlite
 from ..sheet_templates import normalize_date_str
 from ..utils import write_audit
 
@@ -176,6 +177,8 @@ async def group_mark_done(
         raise HTTPException(403, f"仅{GROUP_NAME[group]}或生产主管/管理层可标记")
 
     # 同一父单的分组完成串行重算，质检与装配撤销也在同一任务行上互斥。
+    if group == "assembly":
+        await lock_quality_task_on_sqlite(db, task_id)
     o = await _produce_order(db, order_id, lock=True)
     if o.status == "voided" or o.project.is_deleted:
         raise HTTPException(409, "已作废的任务单不可操作")
@@ -194,6 +197,8 @@ async def group_mark_done(
         t.quality_queued = data.done
         t.quality_done_at = None
         t.quality_done_by = None
+        if not data.done:
+            await db.execute(update(models.Attachment).where(*current_quality_reports(t.id)).values(kind="previous"))
 
     # 重算父生产单：两组都 done → done；否则回 in_progress
     res = await db.execute(select(models.ProduceGroupTask).where(

@@ -94,6 +94,7 @@ export interface OverviewRow {
   production_status: string
   shipment_status: string
   is_spare: boolean
+  spare_available_qty?: number | null
   description?: string | null
   manager_id?: number | null
   manager_name?: string | null

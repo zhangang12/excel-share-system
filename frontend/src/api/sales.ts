@@ -9,6 +9,11 @@ export interface SalesLedgerRow {
   status: string
   qty?: number | null
   unit?: string | null
+  spare_project_id?: number | null
+  spare_code?: string | null
+  spare_name?: string | null
+  spare_qty?: number | null
+  spare_unit?: string | null
   sales_uid?: number | null
   sales_name?: string | null
   customer?: string | null
@@ -67,6 +72,8 @@ export interface SalesOrderForm {
   name: string
   qty: number
   unit: string
+  spare_project_id?: number | null
+  spare_qty?: number
   customer: string
   cust_type: string
   contract: string
@@ -84,6 +91,14 @@ export interface SalesOrderForm {
   receiver: { name: string; company: string; phone: string; addr: string }
 }
 
+export interface SalesSpareOption {
+  project_id: number
+  code: string
+  name: string
+  available_qty: number
+  unit: string
+}
+
 export const salesApi = {
   ledger: (params?: { kw?: string; cust_type?: string; contract?: string; sales_uid?: number; balance_month?: string; year?: string; page?: number; page_size?: number }) =>
     http.get<SalesLedgerList>('/sales/ledger', { params }).then((r) => r.data),
@@ -95,6 +110,9 @@ export const salesApi = {
   nextCode: (year?: string) =>
     http.get<{ code: string }>('/sales/next-code', { params: year ? { year } : {} }).then((r) => r.data.code),
 
+  spareOptions: (ledgerId?: number | null) =>
+    http.get<SalesSpareOption[]>('/sales/spare-options', { params: ledgerId ? { ledger_id: ledgerId } : {} }).then((r) => r.data),
+
   // 🆕 可分配销售员名单（拥有 sales/sales_lead 角色的在职用户），台账编辑下拉用
   salespeople: () => http.get<{ id: number; name: string }[]>('/sales/salespeople').then((r) => r.data),
 
@@ -105,7 +123,7 @@ export const salesApi = {
   equipmentNames: () => http.get<string[]>('/sales/equipment-names').then((r) => r.data),
 
   createOrder: (data: SalesOrderForm) =>
-    http.post<{ project_id: number; code: string; order_ids: number[]; ledger_id?: number }>('/sales/orders', data).then((r) => r.data),
+    http.post<{ project_id: number; code: string; order_ids: number[]; ledger_id?: number; order_state?: 'pending' | null }>('/sales/orders', data).then((r) => r.data),
 
   // 🆕 待审批/草稿下单的下单资料暂存（审批通过后自动转挂各部门任务）
   pendingFiles: (lid: number, files: File[]) => {
