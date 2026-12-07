@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import FileResponse, StreamingResponse
+from PIL import Image
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -45,6 +46,7 @@ ALLOWED_BIZ_TYPES = {
     "aftersales_payproof",  # 🆕 反馈#445 没有发票的费用行附的付款记录（转账 / 支付截图）
     "sales_note",  # 🆕 反馈#453 销售台账收款批注的截图/附件（kind=prepay/before_ship/balance）
     "quality_report",  # 装配交接任务的质检验收单
+    "wh_packlist_photo",  # 仓库按发货清单留存的备货图片
 }
 
 # 统一允许的扩展名（按业务需要可在端点层再细化）
@@ -87,6 +89,15 @@ async def save_upload(
         raise HTTPException(400, "质检验收单不能为空文件")
     if len(content) > settings.max_upload_size:
         raise HTTPException(413, "文件过大")
+    if biz_type == "wh_packlist_photo":
+        formats = {"jpg": "JPEG", "jpeg": "JPEG", "png": "PNG", "gif": "GIF", "bmp": "BMP", "webp": "WEBP"}
+        try:
+            with Image.open(io.BytesIO(content), formats=list(set(formats.values()))) as photo:
+                if photo.format != formats.get(ext):
+                    raise ValueError("image extension mismatch")
+                photo.verify()
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise HTTPException(400, "请选择有效的 JPG、PNG、GIF、BMP 或 WebP 图片") from exc
     sub = datetime.now(timezone.utc).strftime("%Y%m")
     rel = f"{sub}/{uuid.uuid4().hex}.{ext}"
     dest = Path(settings.files_dir) / rel
@@ -150,11 +161,23 @@ async def _authorize_sales_note(db: AsyncSession, user: models.User, biz_id: Opt
     return ledger
 
 
+async def _authorize_packlist_photo(db: AsyncSession, user: models.User, project_id: Optional[int], *, write=False):
+    from .warehouse_router import require_packlist_access, warehouse_packlists
+    await require_packlist_access(user)
+    stmt = warehouse_packlists().where(models.Shipment.project_id == project_id)
+    if write:
+        stmt = stmt.where(models.Shipment.project.has(models.Project.is_deleted.is_(False)))
+    if await db.scalar(stmt) is None:
+        raise HTTPException(404, "该项目没有可用的仓库发货清单")
+
+
 async def _authorize_attachment_read(db: AsyncSession, user: models.User, biz_type: str, biz_id: Optional[int]):
     if biz_type == "sales_note":
         await _authorize_sales_note(db, user, biz_id)
     elif biz_type == "quality_report":
         await authorize_report(db, user, biz_id)
+    elif biz_type == "wh_packlist_photo":
+        await _authorize_packlist_photo(db, user, biz_id)
 
 
 @router.post("", response_model=schemas.AttachmentOut)
@@ -176,6 +199,9 @@ async def upload(
     elif biz_type == "quality_report":
         task = await authorize_report(db, current, biz_id, write=True)
         project_id, kind = task.project_id, None
+    elif biz_type == "wh_packlist_photo":
+        await _authorize_packlist_photo(db, current, biz_id, write=True)
+        project_id, kind = biz_id, None
     a = await save_upload(
         db, file, biz_type=biz_type, biz_id=biz_id, kind=kind,
         project_id=project_id, user=current,
@@ -284,6 +310,8 @@ async def remove(
         raise HTTPException(404, "附件不存在")
     if a.biz_type == "sales_note":
         await _authorize_sales_note(db, current, a.biz_id)
+    elif a.biz_type == "wh_packlist_photo":
+        await _authorize_packlist_photo(db, current, a.biz_id, write=True)
     elif a.biz_type == "quality_report":
         await authorize_report(db, current, a.biz_id, write=True)
         # 拿到任务锁后重读，装配撤回可能已将这份验收单转为历史记录。

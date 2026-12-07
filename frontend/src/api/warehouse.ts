@@ -57,6 +57,7 @@ export interface ShipListPendingRow {
   packlist_status: 'requested' | 'ready'
   ready_at?: string | null; ready_by_name?: string | null
   files: ShipListFile[]
+  photos?: ShipListItem[]
 }
 
 export const whApi = {
@@ -66,6 +67,14 @@ export const whApi = {
     http.get<ShipListPendingRow[]>('/wh/ship-list/pending', { params: { status } }).then((r) => r.data),
   shipListReady: (projectId: number) =>
     http.post<{ message: string }>(`/wh/ship-list/${projectId}/ready`).then((r) => r.data),
+  uploadPacklistPhoto: (projectId: number, file: File) => {
+    const form = new FormData()
+    form.append('biz_type', 'wh_packlist_photo')
+    form.append('biz_id', String(projectId))
+    form.append('file', file)
+    return http.post<ShipListItem>('/attachments', form).then(r => r.data)
+  },
+  removePacklistPhoto: (id: number) => http.delete(`/attachments/${id}`),
   // kw 现在搜 名称/规格/编码/单位/库位/材质；另可按库位精确筛、只看低于安全库存
   materials: (params?: { kw?: string; location?: string; low_only?: boolean } | string) => {
     const p = typeof params === 'string' ? { kw: params } : (params || {})

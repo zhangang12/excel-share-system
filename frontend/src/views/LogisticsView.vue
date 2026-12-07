@@ -4,7 +4,7 @@ import { ref, onMounted, reactive, computed } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Van, Edit, Clock, Phone, Location } from '@element-plus/icons-vue'
 import { http } from '@/api'
-import { fmtMoney } from '@/utils/format'
+import { fmtDateTime, fmtMoney } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 import { downloadAttachment } from '@/api/orders'
 import ProjectFlowButton from '@/components/ProjectFlowButton.vue'   // 🆕 #385 全流程进度同步到各部门
@@ -22,6 +22,7 @@ interface BoardRow {
   code: string
   name: string
   status: 'pending' | 'shipped'
+  shipped_at?: string | null
   design_files: AttOut[]
   electric_files: AttOut[]
   design_state: DeptState
@@ -72,15 +73,28 @@ const yearFilter = ref(curYear)
 const yearOptions = computed(() => { const y = parseInt(curYear); return [y - 1, y, y + 1].map(String) })
 // 🆕 筛选口径：发货状态（未发货 / 已发货 / 空=全部）。默认「未发货」——物流每天要处理的就是这批。
 const shipStatusFilter = ref('未发货')
+const shipMonth = ref('')
+function changeShipMonth() {
+  if (shipMonth.value) shipStatusFilter.value = '已发货'
+  return load()
+}
+function changeShipStatus() {
+  if (shipStatusFilter.value !== '已发货') shipMonth.value = ''
+  return load()
+}
 
+let latestBoardRequest = 0
 async function load() {
+  const request = ++latestBoardRequest
   loading.value = true
   try {
-    rows.value = (await http.get<BoardRow[]>('/logistics/board', {
-      params: { year: yearFilter.value, ship_status: shipStatusFilter.value || undefined }
-    })).data
+    const { data } = await http.get<BoardRow[]>('/logistics/board', {
+      params: { year: yearFilter.value, ship_status: shipStatusFilter.value || undefined,
+                ship_month: shipMonth.value ? `${yearFilter.value}-${shipMonth.value}` : undefined }
+    })
+    if (request === latestBoardRequest) rows.value = data
   } finally {
-    loading.value = false
+    if (request === latestBoardRequest) loading.value = false
   }
 }
 onMounted(load)
@@ -218,21 +232,25 @@ async function confirmShip(force = false) {
 <template>
   <div>
     <div class="page-header">
-      <div>
+      <div class="board-heading">
         <h1>物流发货部</h1>
         <div class="desc">
           新项目自动建发货待办；设计/电工产物汇总，生产显示完成状态；
           <b>发货闸门：已下单任务全部完成才可发（D5）</b>；发货日期自动回传销售台账
         </div>
       </div>
-      <div class="spacer"></div>
-      <el-select v-model="yearFilter" size="large" style="width:100px" @change="load">
+      <el-select v-model="yearFilter" aria-label="年份" size="large" style="width:116px" @change="load">
         <el-option v-for="y in yearOptions" :key="y" :label="y + '年'" :value="y" />
+      </el-select>
+      <el-select v-model="shipMonth" aria-label="发货月份" placeholder="全部发货月份" size="large"
+                 style="width:140px" @change="changeShipMonth">
+        <el-option label="全部发货月份" value="" />
+        <el-option v-for="m in 12" :key="m" :label="m + '月'" :value="String(m).padStart(2, '0')" />
       </el-select>
       <!-- 🆕 筛选改成「发货状态」：这是发货看板，物流关心的是发没发货，不是项目立项状态。
            旧的「进行中」= 未发货 且 项目状态≠已完成，把 27 张「未发货但项目被标已完成」
            的单挡在两个筛选之外（只有「全部」才看得到），而运费就是在这张表上录的。 -->
-      <el-select v-model="shipStatusFilter" size="large" style="width:110px" @change="load">
+      <el-select v-model="shipStatusFilter" aria-label="发货状态" size="large" style="width:110px" @change="changeShipStatus">
         <el-option label="未发货" value="未发货" />
         <el-option label="已发货" value="已发货" />
         <el-option label="全部" value="" />
@@ -251,6 +269,9 @@ async function confirmShip(force = false) {
           </template>
         </el-table-column>
         <el-table-column prop="name" label="名称" min-width="130" show-overflow-tooltip />
+        <el-table-column label="发货时间" width="150">
+          <template #default="{ row }">{{ fmtDateTime(row.shipped_at, '—', 'Asia/Shanghai') }}</template>
+        </el-table-column>
         <el-table-column label="说明书/铭牌" min-width="120" align="center">
           <template #default="{ row }">
             <el-tag v-if="row.design_files.length" size="small" type="success" effect="light" round>已收到 {{ row.design_files.length }}</el-tag>
@@ -444,6 +465,7 @@ async function confirmShip(force = false) {
 </template>
 
 <style scoped>
+.board-heading { flex: 1 1 320px; }
 /* 🆕 #397 发货闸门操作列：两个按钮放得下就并排，放不下自动换行，绝不被裁掉 */
 .gate-cell { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .code { color: var(--primary, #2563eb); }

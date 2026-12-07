@@ -1888,6 +1888,7 @@ class ShipListPendingRow(BaseModel):
     ready_at: Optional[datetime] = None
     ready_by_name: Optional[str] = None
     files: list[AttachmentOut] = []            # 设计推送的发货清单文件（仓库只看/下载/打印）
+    photos: list[AttachmentOut] = Field(default_factory=list)
 
 
 # ==================== 🆕 OA 审批 ====================

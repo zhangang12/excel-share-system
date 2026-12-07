@@ -13,7 +13,7 @@
 """
 import logging
 from datetime import date, datetime, timezone, timedelta
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
 from pydantic import BaseModel
@@ -304,6 +304,7 @@ async def list_orders(
     limit: int = Query(200, ge=1, le=500),
     current: models.User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    done_month: Annotated[Optional[str], Query(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$", description="实际完成月份 YYYY-MM")] = None,
 ):
     """工作台列表：工人=本人任务；部门负责人=本部门全量；管理层=全量（可按 dept 过滤）。"""
     q = (select(models.DeptOrder)
@@ -325,6 +326,10 @@ async def list_orders(
     if month:
         # 按接单/制图开始月份过滤（start_date 为 'YYYY-MM-DD' 字符串，前缀匹配）
         q = q.where(models.DeptOrder.start_date.like(f"{month}%"))
+    if done_month:
+        # 完成月份独立于项目编号年度；去年下单的项目也能在本月完成。
+        q = q.where(models.DeptOrder.status == "done",
+                    models.DeptOrder.done_date.startswith(f"{done_month}-"))
     if dept:
         _dept_or_400(dept)
         q = q.where(models.DeptOrder.dept == dept)

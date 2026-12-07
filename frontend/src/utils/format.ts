@@ -30,9 +30,10 @@ export function fmtDate(s?: string | null, mode: 'iso' | 'cn' | 'md' = 'iso', da
   if (!s) return dash
   const d = new Date(s)
   if (Number.isNaN(d.getTime())) return s.toString()
-  const y = d.getFullYear()
-  const m = d.getMonth() + 1
-  const day = d.getDate()
+  // ISO 纯日期是日历日期；时间戳仍按查看者的本地时间展示。
+  const [y, m, day] = d.toISOString().slice(0, 10) === s
+    ? [d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()]
+    : [d.getFullYear(), d.getMonth() + 1, d.getDate()]
   if (mode === 'cn') return `${y}年${m}月${day}日`
   if (mode === 'md') return `${String(m).padStart(2, '0')}月${String(day).padStart(2, '0')}日`
   return `${y}-${String(m).padStart(2, '0')}-${String(day).padStart(2, '0')}`

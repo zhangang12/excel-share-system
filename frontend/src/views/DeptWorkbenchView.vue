@@ -126,7 +126,7 @@ const yearOptions = computed(() => {
   const y = parseInt(curYear); return [y - 1, y, y + 1].map(String)
 })
 const projStatusFilter = ref('进行中')
-// 月份筛选（按接单/制图开始 start_date 月份）：'' = 全部月份，否则 '01'..'12'
+// 设计部看完成月份；其他部门沿用接单月份。
 const monthFilter = ref('')
 const monthOptions = Array.from({ length: 12 }, (_, i) => {
   const v = String(i + 1).padStart(2, '0')
@@ -136,6 +136,28 @@ const monthOptions = Array.from({ length: 12 }, (_, i) => {
 const ymParam = () => (monthFilter.value ? `${yearFilter.value}-${monthFilter.value}` : undefined)
 // 负责人筛选（仅负责人/管理层可用）：undefined = 全部负责人
 const workerFilter = ref<number | undefined>(undefined)
+const designMonth = computed(() => dept.value === 'design' ? ymParam() : undefined)
+const designMonthTab = computed(() => dept.value === 'design' && ['track', 'done', 'outsource'].includes(activeTab.value))
+const filterByCompletion = computed(() => Boolean(designMonth.value && designMonthTab.value))
+const shownStatus = computed({
+  get: () => filterByCompletion.value ? '已完成' : projStatusFilter.value,
+  set: value => { projStatusFilter.value = value },
+})
+const completedMonthOrders = ref<DeptOrder[]>([])
+const loadingMonth = ref(false)
+let monthRequest = 0
+async function loadCompletedMonth() {
+  const request = ++monthRequest
+  completedMonthOrders.value = []
+  loadingMonth.value = Boolean(designMonth.value)
+  if (!designMonth.value) return
+  try {
+    const rows = await ordersApi.completedDesignOrders(designMonth.value, workerFilter.value)
+    if (request === monthRequest) completedMonthOrders.value = rows
+  } finally {
+    if (request === monthRequest) loadingMonth.value = false
+  }
+}
 
 // ---- 数据加载 ----
 async function load() {
@@ -167,8 +189,9 @@ async function load() {
       return
     }
     const [os, opt] = await Promise.all([
-      ordersApi.list(dept.value, undefined, yearFilter.value, undefined, ym, workerFilter.value, 500),
+      ordersApi.list(dept.value, undefined, yearFilter.value, undefined, dept.value === 'design' ? undefined : ym, workerFilter.value, 500),
       ordersApi.options(dept.value),
+      loadCompletedMonth(),
     ])
     orders.value = os
     options.value = opt
@@ -590,7 +613,8 @@ const myUid = computed(() => auth.user?.id)
 function isMyOrder(o: DeptOrder) { return o.worker_id === myUid.value }
 const myPending  = computed(() => orders.value.filter(o => o.status === 'assigned'    && isMyOrder(o) && matchSearch(o)))
 const myWorking  = computed(() => orders.value.filter(o => o.status === 'in_progress' && isMyOrder(o) && matchSearch(o)))
-const myDone     = computed(() => orders.value.filter(o => o.status === 'done'        && isMyOrder(o) && matchSearch(o)))
+const myDone     = computed(() => (designMonth.value ? completedMonthOrders.value : orders.value)
+  .filter(o => o.status === 'done' && isMyOrder(o) && matchSearch(o)))
 // ---- 负责人视角数据 ----
 const pendingAssign = computed(() => orders.value.filter(o => o.status === 'pending_assign' && matchSearch(o)))
 
@@ -602,6 +626,7 @@ const pendingAssign = computed(() => orders.value.filter(o => o.status === 'pend
 //   现在：取数不带状态，「我的订单(待接单/进行中/已完成)」与「待分派」各自按 status 分 tab、
 //   不受下拉影响（同一维度两个控件本就是设计错误）；下拉只收窄下面这个全量列表。
 const statusFiltered = computed(() => {
+  if (designMonth.value) return completedMonthOrders.value
   const s = projStatusFilter.value
   if (!s) return orders.value
   return orders.value.filter(o => s === '已完成' ? o.status === 'done' : o.status !== 'done')
@@ -953,14 +978,16 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
       <el-select v-model="yearFilter" size="large" style="width:100px" @change="load">
         <el-option v-for="y in yearOptions" :key="y" :label="y + '年'" :value="y" />
       </el-select>
-      <el-select v-model="monthFilter" size="large" style="width:110px" clearable placeholder="全部月份" @change="load">
+      <el-select v-if="dept !== 'design' || designMonthTab" v-model="monthFilter" size="large" style="width:110px" clearable
+                 :aria-label="dept === 'design' ? '完成月份' : '月份'" :placeholder="dept === 'design' ? '完成月份' : '全部月份'"
+                 @change="dept === 'design' ? loadCompletedMonth() : load()">
         <el-option v-for="m in monthOptions" :key="m.v" :label="m.l" :value="m.v" />
       </el-select>
       <!-- 🆕 #334/#335 只作用于「任务跟踪 / 外协」；「我的订单」三个 tab 本身就是状态维度，不受它影响 -->
       <el-tooltip content="按任务单状态筛选「任务跟踪 / 外协」列表；「我的订单」三个页签本身已按状态分，不受此筛选影响"
                   placement="bottom">
         <!-- @change 必须留：生产部三个组(钣金/装配/封板)仍按 group_done 走服务端筛选，需要重新取数 -->
-        <el-select v-model="projStatusFilter" size="large" style="width:100px" @change="load">
+        <el-select v-model="shownStatus" :disabled="filterByCompletion" size="large" style="width:100px" @change="load">
           <el-option label="进行中" value="进行中" />
           <el-option label="已完成" value="已完成" />
           <el-option label="全部" value="" />
@@ -1256,7 +1283,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
         </el-tab-pane>
 
         <el-tab-pane v-if="isWorker && !isProduce" :label="`我的订单（已完成 ${myDone.length}）`" name="done">
-          <el-table show-overflow-tooltip :data="myDone" stripe v-loading="loading" max-height="calc(100vh - 240px)" :scrollbar-always-on="true">
+          <el-table show-overflow-tooltip :data="myDone" stripe v-loading="loading || loadingMonth" max-height="calc(100vh - 240px)" :scrollbar-always-on="true">
             <el-table-column label="项目编号" min-width="112">
               <template #default="{ row }"><b>{{ row.project_code }}</b></template>
             </el-table-column>
@@ -1311,7 +1338,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
               </template>
             </el-table-column>
           </el-table>
-          <EmptyHint v-if="!loading && !myDone.length" text="还没有已完成的任务" size="sm" />
+          <EmptyHint v-if="!loading && !loadingMonth && !myDone.length" text="还没有已完成的任务" size="sm" />
         </el-tab-pane>
         <!-- ===== 负责人 / 管理层：待分派 + 任务跟踪 ===== -->
         <el-tab-pane v-if="isLead || isMgr" :label="`待分派 (${pendingAssign.length})`" name="assign">
@@ -1347,7 +1374,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
         </el-tab-pane>
 
         <el-tab-pane v-if="isLead || isMgr" label="任务跟踪" name="track">
-          <el-table show-overflow-tooltip :data="trackingList" stripe v-loading="loading" max-height="calc(100vh - 240px)" :scrollbar-always-on="true">
+          <el-table show-overflow-tooltip :data="trackingList" stripe v-loading="loading || loadingMonth" max-height="calc(100vh - 240px)" :scrollbar-always-on="true">
             <!-- 🆕 #385 全流程进度同步到所有带项目编号的部门：主管盯进度时最需要看
                  上下游卡在哪一环，不用再切到销售台账去查 -->
             <el-table-column label="项目编号" min-width="152">
@@ -1473,8 +1500,8 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
               外协人员（{{ (options?.outsource_workers || []).map(u => u.name).join('、') }}）的订单状态，仅本部门负责人/管理层可见。
             </span>
           </div>
-          <EmptyHint v-if="!loading && !outsourceOrders.length" text="该外协人员暂无订单" />
-          <el-table v-else show-overflow-tooltip :data="outsourceOrders" stripe v-loading="loading"
+          <EmptyHint v-if="!loading && !loadingMonth && !outsourceOrders.length" text="该外协人员暂无订单" />
+          <el-table v-else show-overflow-tooltip :data="outsourceOrders" stripe v-loading="loading || loadingMonth"
                     max-height="calc(100vh - 280px)" :scrollbar-always-on="true">
             <el-table-column label="项目编号" min-width="112">
               <template #default="{ row }"><b>{{ row.project_code }}</b></template>
@@ -1520,11 +1547,11 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
             <span class="muted small">共 {{ smRowsView.length }} 项</span>
           </div>
           <el-table class="grp-x-table" show-overflow-tooltip :data="smRowsView" stripe v-loading="loading" max-height="calc(100vh - 300px)" :scrollbar-always-on="true">
-            <el-table-column type="index" label="#" width="56" align="center" />
-            <el-table-column label="项目编号" min-width="130"><template #default="{ row }"><b class="code">{{ row.code }}</b></template></el-table-column>
-            <el-table-column prop="name" label="项目名称" min-width="240" show-overflow-tooltip />
-            <el-table-column label="设计师" min-width="100" align="center"><template #default="{ row }">{{ row.designer || '—' }}</template></el-table-column>
-            <el-table-column label="材料库位" min-width="130">
+            <el-table-column type="index" label="#" width="30" align="center" />
+            <el-table-column label="项目编号" min-width="80"><template #default="{ row }"><b class="code">{{ row.code }}</b></template></el-table-column>
+            <el-table-column prop="name" label="项目名称" min-width="106" show-overflow-tooltip />
+            <el-table-column label="设计师" min-width="50" align="center"><template #default="{ row }">{{ row.designer || '—' }}</template></el-table-column>
+            <el-table-column label="材料库位" min-width="64">
               <template #default="{ row }">
                 <span v-if="row.material_locations && row.material_locations.length">
                   <el-tag v-for="l in row.material_locations" :key="l" size="small" type="warning" effect="plain" style="margin:1px 3px 1px 0">{{ l }}</el-tag>
@@ -1532,14 +1559,14 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                 <span v-else class="muted">—</span>
               </template>
             </el-table-column>
-            <el-table-column label="派给" min-width="130" align="center">
+            <el-table-column class-name="group-actions" label="派给" min-width="57" align="center">
               <template #default="{ row }">
                 {{ row.worker_name || '—' }}
                 <el-button v-if="(isLead || isMgr) && !row.group_done" size="small" link type="primary"
                            @click="openGroupReassign(row, 'sheetmetal')">换人</el-button>
               </template>
             </el-table-column>
-            <el-table-column label="钣金装配表" min-width="200" align="center">
+            <el-table-column class-name="group-actions" label="钣金装配表" min-width="82" align="center">
               <template #default="{ row }">
                 <template v-if="row.sheetmetal_datasheet_id">
                   <!-- 反馈#383/#384：原来是纯图标按钮（文字藏在悬停提示里），而隔壁「外协加工」列
@@ -1555,7 +1582,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                  7/22 加的「sheetpkg 同步推钣金组」一并撤掉（orders_router.start_push）。
                  CAD激光图纸照常推采购（激光域）和封板组，封板组 tab 那一列没动。 -->
             <!-- 🆕 #269/#295 冷作图纸：设计部上传推送钣金组（状态 + 打包下载抽屉） -->
-            <el-table-column label="冷作图纸" min-width="150" align="center">
+            <el-table-column class-name="group-actions" label="冷作图纸" min-width="72" align="center">
               <template #default="{ row }">
                 <!-- 文件不罗列在列表中：状态 + 打包下载（开抽屉预览/勾选/打包 zip） -->
                 <StatusPill :text="(row.coldwork_files || []).length ? `已推送 ${(row.coldwork_files || []).length}` : '待推送'"
@@ -1564,24 +1591,24 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                            title="预览 / 打包下载" @click="openCellPack(row, row.coldwork_files, '冷作图纸')">打包下载</el-button>
               </template>
             </el-table-column>
-            <el-table-column label="图纸上传时间" min-width="164" align="center">
+            <el-table-column class-name="group-time" label="图纸上传时间" min-width="82" align="center">
               <template #default="{ row }">
                 <span title="最近一份已推送图纸的上传时间（北京时间）">{{ fmtDateTime(row.drawing_uploaded_at, '—', 'Asia/Shanghai') }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="派单时间" min-width="130" align="center">
+            <el-table-column label="派单时间" min-width="76" align="center">
               <template #default="{ row }">{{ row.dispatch_date ? fmtDate(row.dispatch_date) : '—' }}</template>
             </el-table-column>
-            <el-table-column label="钣金完成" min-width="250" align="center">
+            <el-table-column class-name="group-actions" label="钣金完成" min-width="77" align="center">
               <template #default="{ row }">
                 <StatusPill :text="row.group_done ? '已完成' : '进行中'" :variant="row.group_done ? 'success' : 'danger'" />
-                <span v-if="row.group_done && row.done_date" class="muted small" style="margin-left:6px">{{ fmtDate(row.done_date) }}</span>
-                <el-button size="small" :type="row.group_done ? 'default' : 'success'" link style="margin-left:8px" @click="toggleGroupDone(row)">
+                <span v-if="row.group_done && row.done_date" class="muted small">{{ fmtDate(row.done_date) }}</span>
+                <el-button size="small" :type="row.group_done ? 'default' : 'success'" link @click="toggleGroupDone(row)">
                   {{ row.group_done ? '撤销' : '标记完成' }}
                 </el-button>
               </template>
             </el-table-column>
-            <el-table-column label="设备倒计时" min-width="112" align="center">
+            <el-table-column label="设备倒计时" min-width="72" align="center">
               <template #default="{ row }">
                 <span :class="{ 'eff-bad': row.device_countdown_days < 0 }"
                       :title="row.delivery_date ? '交货日期 ' + row.delivery_date : '尚未填写交货日期'">
@@ -1603,11 +1630,11 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
             <span class="muted small">共 {{ asmRowsView.length }} 项</span>
           </div>
           <el-table class="grp-x-table" show-overflow-tooltip :data="asmRowsView" stripe v-loading="loading" max-height="calc(100vh - 300px)" :scrollbar-always-on="true">
-            <el-table-column type="index" label="#" width="56" align="center" />
-            <el-table-column label="项目编号" min-width="130"><template #default="{ row }"><b class="code">{{ row.code }}</b></template></el-table-column>
-            <el-table-column prop="name" label="项目名称" min-width="220" show-overflow-tooltip />
-            <el-table-column label="设计师" min-width="90" align="center"><template #default="{ row }">{{ row.designer || '—' }}</template></el-table-column>
-            <el-table-column label="材料库位" min-width="130">
+            <el-table-column type="index" label="#" width="30" align="center" />
+            <el-table-column label="项目编号" min-width="80"><template #default="{ row }"><b class="code">{{ row.code }}</b></template></el-table-column>
+            <el-table-column prop="name" label="项目名称" min-width="106" show-overflow-tooltip />
+            <el-table-column label="设计师" min-width="50" align="center"><template #default="{ row }">{{ row.designer || '—' }}</template></el-table-column>
+            <el-table-column label="材料库位" min-width="64">
               <template #default="{ row }">
                 <span v-if="row.material_locations && row.material_locations.length">
                   <el-tag v-for="l in row.material_locations" :key="l" size="small" type="warning" effect="plain" style="margin:1px 3px 1px 0">{{ l }}</el-tag>
@@ -1615,14 +1642,14 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                 <span v-else class="muted">—</span>
               </template>
             </el-table-column>
-            <el-table-column label="派给" min-width="130" align="center">
+            <el-table-column class-name="group-actions" label="派给" min-width="57" align="center">
               <template #default="{ row }">
                 {{ row.worker_name || '—' }}
                 <el-button v-if="(isLead || isMgr) && !row.group_done" size="small" link type="primary"
                            @click="openGroupReassign(row, 'assembly')">换人</el-button>
               </template>
             </el-table-column>
-            <el-table-column label="钣金装配表" min-width="180" align="center">
+            <el-table-column class-name="group-actions" label="钣金装配表" min-width="82" align="center">
               <template #default="{ row }">
                 <template v-if="row.sheetmetal_datasheet_id">
                   <!-- 反馈#383/#384：统一成「编辑」+图标，与隔壁「外协加工」列一致（原来是纯图标） -->
@@ -1631,11 +1658,11 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                 <span v-else class="muted">—</span>
               </template>
             </el-table-column>
-            <el-table-column label="标准件清单" min-width="120" align="center">
+            <el-table-column label="标准件清单" min-width="68" align="center">
               <template #default="{ row }"><StatusPill :text="row.standard_ready ? '已备齐' : '进行中'" :variant="row.standard_ready ? 'success' : 'danger'" /></template>
             </el-table-column>
             <!-- 🆕 反馈#258：外协加工列改「编辑外协加工表」（支持预览+编辑），参考钣金组的钣金装配表列 -->
-            <el-table-column label="外协加工" min-width="150" align="center">
+            <el-table-column class-name="group-actions" label="外协加工" min-width="82" align="center">
               <template #default="{ row }">
                 <template v-if="row.outsource_datasheet_id">
                   <!-- 🆕 反馈#449：与「装配排产表」统一成「图标+文字」，不再一个有色有图标、一个纯文字 -->
@@ -1647,7 +1674,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
               </template>
             </el-table-column>
             <!-- 🆕 #304 钳工图纸：设计部上传推送装配组（钳工=装配组的人不设独立组；状态 + 打包下载抽屉，交互同钣金组 CAD激光图纸列） -->
-            <el-table-column label="钳工图纸" min-width="150" align="center">
+            <el-table-column class-name="group-actions" label="钳工图纸" min-width="72" align="center">
               <template #default="{ row }">
                 <!-- 文件不罗列在列表中：状态 + 打包下载（开抽屉预览/勾选/打包 zip） -->
                 <StatusPill :text="(row.fitter_files || []).length ? `已推送 ${(row.fitter_files || []).length}` : '待推送'"
@@ -1656,24 +1683,24 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                            title="预览 / 打包下载" @click="openCellPack(row, row.fitter_files, '钳工图纸')">打包下载</el-button>
               </template>
             </el-table-column>
-            <el-table-column label="图纸上传时间" min-width="164" align="center">
+            <el-table-column class-name="group-time" label="图纸上传时间" min-width="82" align="center">
               <template #default="{ row }">
                 <span title="最近一份已推送图纸的上传时间（北京时间）">{{ fmtDateTime(row.drawing_uploaded_at, '—', 'Asia/Shanghai') }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="派单时间" min-width="130" align="center">
+            <el-table-column label="派单时间" min-width="76" align="center">
               <template #default="{ row }">{{ row.dispatch_date ? fmtDate(row.dispatch_date) : '—' }}</template>
             </el-table-column>
-            <el-table-column label="装配完成" min-width="250" align="center">
+            <el-table-column class-name="group-actions" label="装配完成" min-width="77" align="center">
               <template #default="{ row }">
                 <StatusPill :text="row.group_done ? '已完成' : '进行中'" :variant="row.group_done ? 'success' : 'danger'" />
-                <span v-if="row.group_done && row.done_date" class="muted small" style="margin-left:6px">{{ fmtDate(row.done_date) }}</span>
-                <el-button size="small" :type="row.group_done ? 'default' : 'success'" link style="margin-left:8px" @click="toggleGroupDone(row)">
+                <span v-if="row.group_done && row.done_date" class="muted small">{{ fmtDate(row.done_date) }}</span>
+                <el-button size="small" :type="row.group_done ? 'default' : 'success'" link @click="toggleGroupDone(row)">
                   {{ row.group_done ? '撤销' : '标记完成' }}
                 </el-button>
               </template>
             </el-table-column>
-            <el-table-column label="设备倒计时" min-width="112" align="center">
+            <el-table-column label="设备倒计时" min-width="72" align="center">
               <template #default="{ row }">
                 <span :class="{ 'eff-bad': row.device_countdown_days < 0 }"
                       :title="row.delivery_date ? '交货日期 ' + row.delivery_date : '尚未填写交货日期'">
@@ -1696,11 +1723,11 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
             <span class="muted small">共 {{ sealRowsView.length }} 项</span>
           </div>
           <el-table class="grp-x-table" show-overflow-tooltip :data="sealRowsView" stripe v-loading="loading" max-height="calc(100vh - 300px)" :scrollbar-always-on="true">
-            <el-table-column type="index" label="#" width="56" align="center" />
-            <el-table-column label="项目编号" min-width="130"><template #default="{ row }"><b class="code">{{ row.code }}</b></template></el-table-column>
-            <el-table-column prop="name" label="项目名称" min-width="220" show-overflow-tooltip />
-            <el-table-column label="设计师" min-width="90" align="center"><template #default="{ row }">{{ row.designer || '—' }}</template></el-table-column>
-            <el-table-column label="材料库位" min-width="130">
+            <el-table-column type="index" label="#" width="30" align="center" />
+            <el-table-column label="项目编号" min-width="80"><template #default="{ row }"><b class="code">{{ row.code }}</b></template></el-table-column>
+            <el-table-column prop="name" label="项目名称" min-width="106" show-overflow-tooltip />
+            <el-table-column label="设计师" min-width="50" align="center"><template #default="{ row }">{{ row.designer || '—' }}</template></el-table-column>
+            <el-table-column label="材料库位" min-width="64">
               <template #default="{ row }">
                 <span v-if="row.material_locations && row.material_locations.length">
                   <el-tag v-for="l in row.material_locations" :key="l" size="small" type="warning" effect="plain" style="margin:1px 3px 1px 0">{{ l }}</el-tag>
@@ -1708,7 +1735,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                 <span v-else class="muted">—</span>
               </template>
             </el-table-column>
-            <el-table-column label="派给" min-width="130" align="center">
+            <el-table-column class-name="group-actions" label="派给" min-width="57" align="center">
               <template #default="{ row }">
                 {{ row.worker_name || '—' }}
                 <el-button v-if="(isLead || isMgr) && !row.group_done" size="small" link type="primary"
@@ -1718,7 +1745,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
             <!-- 反馈#230：封板组工人反馈「激光件清单(编辑)」列不要,已去掉;保留下面设计推送资料分列 -->
             <!-- 🆕 反馈#224 设计推送资料分列：钣金装配表 / CAD激光图纸(待推送-已推送N) / 机架横梁图 -->
             <!-- 🆕 反馈#287：封板组也可「编辑装配表」（同钣金组，复用同一 SheetmetalGrid 弹窗）；无编辑权限角色维持「查看」 -->
-            <el-table-column label="钣金装配表" min-width="120" align="center">
+            <el-table-column class-name="group-actions" label="钣金装配表" min-width="82" align="center">
               <template #default="{ row }">
                 <!-- 反馈#287：封板组也可「编辑装配表」，无编辑权限角色维持「查看」。
                      反馈#383/#384：文字不再藏在悬停提示里，统一成「文字+图标」。 -->
@@ -1729,7 +1756,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                 <span v-else class="muted">—</span>
               </template>
             </el-table-column>
-            <el-table-column label="CAD激光图纸" min-width="150" align="center">
+            <el-table-column class-name="group-actions" label="CAD激光图纸" min-width="76" align="center">
               <template #default="{ row }">
                 <!-- 文件不罗列在列表中：状态 + 打包下载（开抽屉预览/勾选/打包 zip） -->
                 <StatusPill :text="(row.laser_files || []).length ? `已推送 ${(row.laser_files || []).length}` : '待推送'"
@@ -1738,7 +1765,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                            title="预览 / 打包下载" @click="openCellPack(row, row.laser_files, 'CAD激光图纸')">打包下载</el-button>
               </template>
             </el-table-column>
-            <el-table-column label="机架 / 横梁图" min-width="150" align="center">
+            <el-table-column class-name="group-actions" label="机架 / 横梁图" min-width="76" align="center">
               <template #default="{ row }">
                 <!-- 文件不罗列在列表中：状态 + 打包下载（开抽屉预览/勾选/打包 zip） -->
                 <StatusPill :text="(row.sealing_files || []).length ? `已推送 ${(row.sealing_files || []).length}` : '待推送'"
@@ -1747,24 +1774,24 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                            title="预览 / 打包下载" @click="openCellPack(row, row.sealing_files, '机架横梁图')">打包下载</el-button>
               </template>
             </el-table-column>
-            <el-table-column label="图纸上传时间" min-width="164" align="center">
+            <el-table-column class-name="group-time" label="图纸上传时间" min-width="82" align="center">
               <template #default="{ row }">
                 <span title="最近一份已推送图纸的上传时间（北京时间）">{{ fmtDateTime(row.drawing_uploaded_at, '—', 'Asia/Shanghai') }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="派单时间" min-width="130" align="center">
+            <el-table-column label="派单时间" min-width="76" align="center">
               <template #default="{ row }">{{ row.dispatch_date ? fmtDate(row.dispatch_date) : '—' }}</template>
             </el-table-column>
-            <el-table-column label="封板完成" min-width="250" align="center">
+            <el-table-column class-name="group-actions" label="封板完成" min-width="77" align="center">
               <template #default="{ row }">
                 <StatusPill :text="row.group_done ? '已完成' : '进行中'" :variant="row.group_done ? 'success' : 'danger'" />
-                <span v-if="row.group_done && row.done_date" class="muted small" style="margin-left:6px">{{ fmtDate(row.done_date) }}</span>
-                <el-button size="small" :type="row.group_done ? 'default' : 'success'" link style="margin-left:8px" @click="toggleGroupDone(row)">
+                <span v-if="row.group_done && row.done_date" class="muted small">{{ fmtDate(row.done_date) }}</span>
+                <el-button size="small" :type="row.group_done ? 'default' : 'success'" link @click="toggleGroupDone(row)">
                   {{ row.group_done ? '撤销' : '标记完成' }}
                 </el-button>
               </template>
             </el-table-column>
-            <el-table-column label="设备倒计时" min-width="112" align="center">
+            <el-table-column label="设备倒计时" min-width="72" align="center">
               <template #default="{ row }">
                 <span :class="{ 'eff-bad': row.device_countdown_days < 0 }"
                       :title="row.delivery_date ? '交货日期 ' + row.delivery_date : '尚未填写交货日期'">
@@ -2210,6 +2237,17 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
 .grp-filter { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
 .grp-filter .muted { color: var(--el-text-color-secondary); }
 .grp-filter .small { font-size: 12px; }
+/* 分组表按内容分配宽度。状态、下载和完成操作可换行，窄窗口仍能横向浏览。 */
+.grp-x-table :deep(.el-table__cell .cell) { min-width: 0; padding-inline: 4px; }
+.grp-x-table :deep(th.el-table__cell .cell),
+.grp-x-table :deep(td.group-time .cell) { white-space: normal; word-break: normal; line-height: 1.35; }
+.grp-x-table :deep(td.group-actions .cell) {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 2px 4px; white-space: normal; line-height: 1.35;
+}
+.grp-x-table :deep(.group-actions .el-button.is-link) { padding: 1px 0 !important; margin: 0; }
+.grp-x-table :deep(.group-actions .el-button .el-icon + span) { margin-left: 2px; }
+.grp-x-table :deep(.v-pill) { gap: 3px; padding-inline: 5px; }
 /* 🆕 反馈#288：分组 tab 表格横向滚动条常驻——macOS overlay 滚动条不 hover 看不到。
    el-table 内部 el-scrollbar 用 --hidden-default 抑制原生滚动条、改用它自家的自定义细条；
    这里恢复原生横条（显式高度/底色），并隐藏自定义细条避免双条。scoped 仅本组件三个分组 tab 生效。 */

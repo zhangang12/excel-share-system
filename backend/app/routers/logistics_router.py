@@ -6,7 +6,7 @@
 - 确认发货：必传发货单 → status=shipped → 回写 sales_ledger.ship_date（销售台账只读列）
 - 存量兜底：零任务单的存量项目闸门不通过，管理层可 force 强制发货
 """
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
@@ -20,6 +20,7 @@ from ..deps import get_current_user, require_roles
 from ..dept_config import DEPTS
 from ..spare_calls import validate_spare_shipment
 from ..notify import push_message
+from ..overdue import _CN_TZ
 from ..utils import write_audit
 from .attachments_router import save_upload
 from .projects_router import OVERVIEW_KEY_PREFIX
@@ -97,6 +98,7 @@ async def board(
     proj_status: Optional[str] = None,
     current: models.User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    ship_month: Optional[str] = None,
 ):
     """发货看板（物流/管理层；其它角色只读不限制——数据无敏感金额）。
 
@@ -120,13 +122,27 @@ async def board(
     # 「项目没有 Shipment」的兜底分支永远走不到，纯属死代码，一并去掉。
     ship_q = select(models.Shipment).join(models.Project).where(
         models.Project.is_deleted == False)  # noqa: E712
-    if year:
+    if ship_month:
+        # 以中国时间的月初为界。SQLite 将时间保存为无时区的 UTC。
+        try:
+            start = datetime.strptime(ship_month, "%Y-%m").replace(tzinfo=_CN_TZ)
+            end = (start + timedelta(days=32)).replace(day=1)
+            start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            raise HTTPException(422, "发货月份应为 YYYY-MM")
+        ship_q = ship_q.where(models.Shipment.status == "shipped",
+                              models.Shipment.shipped_at >= start, models.Shipment.shipped_at < end)
+    elif year:
         ship_q = ship_q.where(models.Project.code.like(f"{year}-%"))
     if ship_status == "已发货":
         ship_q = ship_q.where(models.Shipment.status == "shipped")
     elif ship_status == "未发货":
         ship_q = ship_q.where(models.Shipment.status != "shipped")
-    res = await db.execute(ship_q.order_by(models.Project.code.desc()).limit(300))
+    if ship_month:
+        ship_q = ship_q.order_by(models.Shipment.shipped_at.desc(), models.Project.code.desc())
+    else:
+        ship_q = ship_q.order_by(models.Project.code.desc()).limit(300)
+    res = await db.execute(ship_q)
     ships = [s for s in res.scalars().all()
              if not str((s.project.extra or {}).get("__o__销售") or "").startswith("备机")]
     pids = [s.project_id for s in ships]
@@ -194,7 +210,8 @@ async def board(
             receiver_phone=s.receiver_phone, receiver_addr=s.receiver_addr,
             ship_doc_name=doc_names.get(s.ship_doc_file_id),
             ship_doc_id=s.ship_doc_file_id,
-            shipped_at=s.shipped_at,
+            shipped_at=(s.shipped_at.replace(tzinfo=timezone.utc)
+                        if s.shipped_at and s.shipped_at.tzinfo is None else s.shipped_at),
             freight_cost=s.freight_cost, freight_payer=s.freight_payer, freight_note=s.freight_note,
             shipment_note=s.shipment_note,
             can_ship=(s.status == "pending" and can),

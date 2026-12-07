@@ -66,6 +66,8 @@ export interface DeptOptions {
 }
 
 export const ordersApi = {
+  completedDesignOrders: (done_month: string, worker_id?: number) =>
+    http.get<DeptOrder[]>('/orders', { params: { dept: 'design', done_month, worker_id, limit: 500 } }).then(r => r.data),
   list: (dept?: string, status?: string, year?: string, proj_status?: string, month?: string,
          worker_id?: number, limit?: number) =>
     http.get<DeptOrder[]>('/orders', { params: { dept, status, year, proj_status, month, worker_id, limit } }).then((r) => r.data),

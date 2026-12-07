@@ -398,7 +398,7 @@ async function submitMat() {
   } catch { /* 查重等错误由拦截器提示 */ } finally { matSubmitting.value = false }
 }
 
-// ===== 🆕 发货清单目录（设计推送 → 仓库只看/下载/打印 → 点「已备齐」通知物流）=====
+// ===== 发货清单目录（设计推送 → 仓库按清单备货 → 点「已备齐」通知物流）=====
 const shipPending = ref<ShipListPendingRow[]>([])
 const shipPendingLoading = ref(false)
 const shipFilter = ref<'requested' | 'ready' | 'all'>('requested')
@@ -408,6 +408,34 @@ async function loadShipPending() {
   finally { shipPendingLoading.value = false }
 }
 watch(shipFilter, () => loadShipPending())
+const photoInput = ref<HTMLInputElement>()
+const photoProjectId = ref<number | null>(null)
+const photoUploading = ref(false)
+function pickPacklistPhoto(projectId: number) {
+  photoProjectId.value = projectId
+  photoInput.value?.click()
+}
+async function uploadPacklistPhoto(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  const projectId = photoProjectId.value
+  input.value = ''
+  if (!file || !projectId || photoUploading.value) return
+  photoUploading.value = true
+  try {
+    await whApi.uploadPacklistPhoto(projectId, file)
+    ElMessage.success('备货图片已上传')
+    await loadShipPending()
+  } catch { /* 错误由 HTTP 拦截器显示 */ }
+  finally { photoUploading.value = false }
+}
+async function removePacklistPhoto(id: number) {
+  try {
+    await whApi.removePacklistPhoto(id)
+    ElMessage.success('备货图片已移除')
+    await loadShipPending()
+  } catch { /* 错误由 HTTP 拦截器显示 */ }
+}
 async function markShipReady(row: ShipListPendingRow) {
   try {
     await ElMessageBox.confirm(`确认「${row.code} ${row.name}」已按发货清单备齐货物？将通知物流发货部可安排发货。`, '已备齐', { type: 'success', confirmButtonText: '已备齐' })
@@ -1804,8 +1832,9 @@ function applyPoPick() {
               <span class="muted" style="font-size:12.5px" v-if="shipSearch">命中 {{ filteredShipPending.length }} / {{ shipPending.length }}</span>
             </div>
             <div class="muted small" style="margin:4px 0 12px">
-              发货清单由设计部下发（同时直推发货部与仓库）。仓库只需按清单核对、备好货物后点「已备齐」，物流发货部即可安排发货——无需在此上传。
+              仓库按设计下发的清单备货，可上传备货图片。备好货物后点「已备齐」，物流发货部即可安排发货。
             </div>
+            <input ref="photoInput" type="file" hidden accept=".jpg,.jpeg,.png,.gif,.bmp,.webp" @change="uploadPacklistPhoto" />
 
             <el-table show-overflow-tooltip :data="filteredShipPending" v-loading="shipPendingLoading" stripe size="small"
                       max-height="calc(100vh - 320px)" :scrollbar-always-on="true">
@@ -1822,6 +1851,21 @@ function applyPoPick() {
                     </div>
                   </div>
                   <span v-else class="muted">— 设计部尚未上传文件</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="备货图片" min-width="160" :show-overflow-tooltip="false">
+                <template #default="{ row }">
+                  <div v-for="photo in row.photos" :key="photo.id" class="ship-file">
+                    <el-button link type="primary" class="packlist-photo" :title="photo.name"
+                               @click="previewShipList(photo)">{{ photo.name }}</el-button>
+                    <el-popconfirm v-if="isManager || photo.uploaded_by === auth.user?.id"
+                                   title="移除这张备货图片？" @confirm="removePacklistPhoto(photo.id)">
+                      <template #reference><el-button link size="small" :icon="Delete" aria-label="移除图片" /></template>
+                    </el-popconfirm>
+                  </div>
+                  <el-button link type="primary" size="small" :icon="Upload" :disabled="photoUploading"
+                             :loading="photoUploading && photoProjectId === row.project_id"
+                             @click="pickPacklistPhoto(row.project_id)">上传图片</el-button>
                 </template>
               </el-table-column>
               <el-table-column label="下发人 / 时间" width="164">
@@ -2457,6 +2501,8 @@ function applyPoPick() {
 .ship-pending-title { font-weight: 600; font-size: 14px; margin-bottom: 10px; color: var(--el-text-color-primary); }
 .ship-cat-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 2px; }
 .ship-files { display: flex; flex-direction: column; gap: 4px; }
+.packlist-photo { max-width: calc(100% - 32px); }
+.packlist-photo :deep(span) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ship-file { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .ship-file-name { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .code { color: var(--el-color-primary, #2563eb); }
