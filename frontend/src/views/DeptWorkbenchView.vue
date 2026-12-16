@@ -398,11 +398,15 @@ const packVisible = ref(false)
 const packTitle = ref('')
 const packZipname = ref('资料')
 const packGroups = ref<{ label: string; items: { id: number; name: string }[] }[]>([])
+function uploadedCount(row: DeptOrder) {
+  return row.start_files.length + row.output_files.length + (row.outsource_files?.length ?? 0)
+}
 function openPack(row: DeptOrder) {
   packTitle.value = `${row.project_code} 资料`
   packZipname.value = `${row.project_code}_资料`
   packGroups.value = [
     { label: '合同技术资料', items: (row.input_files || []).map(f => ({ id: f.id, name: f.name })) },
+    { label: '外协资料', items: row.outsource_files || [] },
     { label: '上传资料', items: [...(row.start_files || []), ...(row.output_files || [])].map(f => ({ id: f.id, name: f.name })) },
   ]
   packVisible.value = true
@@ -618,7 +622,7 @@ const myDone     = computed(() => (designMonth.value ? completedMonthOrders.valu
 // ---- 负责人视角数据 ----
 const pendingAssign = computed(() => orders.value.filter(o => o.status === 'pending_assign' && matchSearch(o)))
 
-// 🆕 #334/#335 顶部「状态」下拉改为**客户端过滤，且只作用于不按状态分 tab 的列表**（任务跟踪/外协）。
+// 🆕 #334/#335 顶部「状态」下拉改为**客户端过滤，且只作用于不按状态分 tab 的列表**（任务跟踪/厂内制作/外协订单）。
 //   起因：2026-07-30 把后端 proj_status 从「项目状态」改成「任务单状态」（cfcc21a，本身是对的，
 //   修的是"筛选与状态列对不上"），但工作台一次取数要供多个 tab 用——下拉默认「进行中」时后端
 //   直接 `DeptOrder.status != done`，把已完成的单在服务端就删光了，客户端的 myDone 只能恒为空。
@@ -664,14 +668,60 @@ async function saveProjectName() {
   }
 }
 
-// ---- 🆕 外协订单：外协人员(后端 dept_config.OUTSOURCE_WORKERS 按账号配置)的任务单单列一个 tab，
-//      供负责人/管理层集中监控其订单状态；外协人员本人看不到该 tab（只看自己的「我的订单」）。
-const outsourceUids = computed(() => new Set((options.value?.outsource_workers || []).map(u => u.id)))
-const isOutsourceSelf = computed(() => !!myUid.value && outsourceUids.value.has(myUid.value))
-const outsourceOrders = computed(() =>
-  statusFiltered.value.filter(o => o.worker_id != null && outsourceUids.value.has(o.worker_id) && matchSearch(o)))
-// 有配置外协人员 + 是负责人/管理层 + 自己不是外协人员
-const showOutsourceTab = computed(() => (isLead.value || isMgr.value) && !isOutsourceSelf.value && outsourceUids.value.size > 0)
+// #477–478 与外协订单共用当前负责人和工作台筛选，保留已离职人员的历史单。
+const workerTabs = computed(() => {
+  if (!options.value || !(isLead.value || isMgr.value)) return []
+  const external = new Set(options.value.outsource_workers?.map(w => w.id))
+  if (myUid.value && external.has(myUid.value)) return []
+  const inHouse: DeptOrder[] = []
+  const outsourced: DeptOrder[] = []
+  for (const order of trackingList.value) {
+    if (order.dept !== dept.value || order.worker_id == null ||
+        order.status === 'pending_assign' || order.status === 'voided') continue
+    if (external.has(order.worker_id)) outsourced.push(order)
+    else inHouse.push(order)
+  }
+  const tabs = []
+  if (dept.value === 'electric') tabs.push({ name: 'inHouse', label: '厂内制作', rows: inHouse })
+  if (external.size) tabs.push({ name: 'outsource', label: '外协订单', rows: outsourced })
+  return tabs
+})
+
+// #479 按份保存，批量选择时只需重试失败的文件。
+const uploadingOrderId = ref<number | null>(null)
+function pickOutsourceFiles(row: DeptOrder) {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.multiple = true
+  input.onchange = async () => {
+    const files = Array.from(input.files || [])
+    if (!files.length || uploadingOrderId.value !== null) return
+    uploadingOrderId.value = row.id
+    const failed: string[] = []
+    try {
+      for (const file of files) {
+        try {
+          await ordersApi.uploadOutsourceFile(row.id, file)
+        } catch {
+          failed.push(file.name)
+        }
+      }
+      if (failed.length) ElMessage.warning(`未上传成功：${failed.join('、')}`)
+      else ElMessage.success(`${row.project_code} 已上传 ${files.length} 份外协资料`)
+      await load()
+    } finally {
+      uploadingOrderId.value = null
+    }
+  }
+  input.click()
+}
+async function removeOutsourceFile(file: OrderAttachment) {
+  try {
+    await ElMessageBox.confirm(`确认移除外协资料「${file.name}」？`, '移除资料', { type: 'warning' })
+  } catch { return }
+  await ordersApi.removeOutsourceFile(file.id)
+  await load()
+}
 
 // ---- 接单（填时间开始） ----
 const startDates = ref<Record<number, { start: string; due: string }>>({})
@@ -975,7 +1025,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
       </div>
       <div class="spacer"></div>
       <el-input v-model="searchQuery" placeholder="搜索项目编号/名称" clearable size="large" style="width:200px" />
-      <el-select v-model="yearFilter" size="large" style="width:100px" @change="load">
+      <el-select v-model="yearFilter" size="large" style="width:112px" @change="load">
         <el-option v-for="y in yearOptions" :key="y" :label="y + '年'" :value="y" />
       </el-select>
       <el-select v-if="dept !== 'design' || designMonthTab" v-model="monthFilter" size="large" style="width:110px" clearable
@@ -983,8 +1033,8 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                  @change="dept === 'design' ? loadCompletedMonth() : load()">
         <el-option v-for="m in monthOptions" :key="m.v" :label="m.l" :value="m.v" />
       </el-select>
-      <!-- 🆕 #334/#335 只作用于「任务跟踪 / 外协」；「我的订单」三个 tab 本身就是状态维度，不受它影响 -->
-      <el-tooltip content="按任务单状态筛选「任务跟踪 / 外协」列表；「我的订单」三个页签本身已按状态分，不受此筛选影响"
+      <!-- 🆕 #334/#335 只作用于「任务跟踪 / 厂内制作 / 外协订单」；「我的订单」三个 tab 本身就是状态维度，不受它影响 -->
+      <el-tooltip :content="dept === 'electric' ? '按任务单状态筛选任务跟踪、厂内制作和外协订单' : '按任务单状态筛选任务跟踪'"
                   placement="bottom">
         <!-- @change 必须留：生产部三个组(钣金/装配/封板)仍按 group_done 走服务端筛选，需要重新取数 -->
         <el-select v-model="shownStatus" :disabled="filterByCompletion" size="large" style="width:100px" @change="load">
@@ -1089,6 +1139,8 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
               </div>
               <div class="tc-name">{{ o.project_name }}</div>
               <div v-if="o.req_text" class="tc-req">📌 {{ o.req_text }}</div>
+              <el-button v-if="o.outsource_files?.length" link size="small" type="primary" :icon="Document"
+                         @click="openPack(o)">外协资料（{{ o.outsource_files.length }}）</el-button>
               <div v-if="o.input_files.length" class="tc-files">
                 <el-tag v-for="f in o.input_files" :key="f.id" size="small" effect="plain"
                         class="file-chip" style="cursor:pointer" @click="preview(f)">
@@ -1125,6 +1177,8 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
               <div class="tc-name">{{ o.project_name }}</div>
               <div v-if="o.req_text" class="tc-req">📌 {{ o.req_text }}</div>
 
+              <el-button v-if="o.outsource_files?.length" link size="small" type="primary" :icon="Document"
+                         @click="openPack(o)">外协资料（{{ o.outsource_files.length }}）</el-button>
               <div v-if="o.input_files.length" class="tc-files">
                 <el-tag v-for="f in o.input_files" :key="f.id" size="small" effect="plain"
                         class="file-chip" style="cursor:pointer" @click="preview(f)">
@@ -1305,9 +1359,9 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
             </el-table-column>
             <el-table-column label="上传资料/产物" min-width="150" align="center">
               <template #default="{ row }">
-                <span class="muted">共 {{ row.start_files.length + row.output_files.length }} 个</span>
+                <span class="muted">共 {{ uploadedCount(row) }} 个</span>
                 <el-button size="small" link type="primary" :icon="Download" style="margin-left:8px"
-                           :disabled="!(row.start_files.length + row.output_files.length)"
+                           :disabled="!uploadedCount(row)"
                            @click="openPack(row)">打包下载</el-button>
               </template>
             </el-table-column>
@@ -1419,7 +1473,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
             </el-table-column>
             <el-table-column label="上传资料" min-width="110" align="center">
               <template #default="{ row }">
-                <el-tag v-if="row.start_files.length + row.output_files.length" size="small" type="success" effect="light" round>已收到 {{ row.start_files.length + row.output_files.length }}</el-tag>
+                <el-tag v-if="uploadedCount(row)" size="small" type="success" effect="light" round>已收到 {{ uploadedCount(row) }}</el-tag>
                 <span v-else class="muted">—</span>
               </template>
             </el-table-column>
@@ -1492,45 +1546,58 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
           </el-table>
         </el-tab-pane>
 
-        <!-- ===== 🆕 生产部-钣金组 tab（被派发项目；只读钣金装配表引用） ===== -->
-        <!-- 🆕 外协订单：只看外协人员的任务单(数据同任务跟踪，只读监控)；外协人员本人不可见 -->
-        <el-tab-pane v-if="showOutsourceTab" :label="`外协订单 (${outsourceOrders.length})`" name="outsource">
-          <div style="display:flex;gap:10px;margin-bottom:10px;align-items:center;flex-wrap:wrap">
-            <span class="muted" style="font-size:13px">
-              外协人员（{{ (options?.outsource_workers || []).map(u => u.name).join('、') }}）的订单状态，仅本部门负责人/管理层可见。
-            </span>
-          </div>
-          <EmptyHint v-if="!loading && !loadingMonth && !outsourceOrders.length" text="该外协人员暂无订单" />
-          <el-table v-else show-overflow-tooltip :data="outsourceOrders" stripe v-loading="loading || loadingMonth"
-                    max-height="calc(100vh - 280px)" :scrollbar-always-on="true">
-            <el-table-column label="项目编号" min-width="112">
+        <!-- #477–479 负责人和管理层按分派结果分组，订单资料沿用同一预览入口。 -->
+        <el-tab-pane v-for="group in workerTabs" :key="group.name" :name="group.name"
+                     :label="`${group.label} (${group.rows.length})`">
+          <EmptyHint v-if="!loading && !loadingMonth && !group.rows.length" :text="`暂无符合条件的${group.label}任务`" />
+          <el-table v-else class="grp-x-table" show-overflow-tooltip :data="group.rows" stripe v-loading="loading || loadingMonth"
+                    max-height="calc(100vh - 260px)" :scrollbar-always-on="true">
+            <el-table-column label="项目编号" min-width="108">
               <template #default="{ row }"><b>{{ row.project_code }}</b></template>
             </el-table-column>
-            <el-table-column prop="project_name" label="项目名称" min-width="180" show-overflow-tooltip />
-            <el-table-column label="负责人" min-width="100">
+            <el-table-column prop="project_name" label="项目名称" min-width="140" show-overflow-tooltip />
+            <el-table-column label="负责人" min-width="62">
               <template #default="{ row }">{{ row.worker_name || '—' }}</template>
             </el-table-column>
-            <el-table-column label="状态" min-width="100" align="center">
+            <el-table-column label="状态" min-width="72" align="center">
               <template #default="{ row }">
                 <StatusPill :text="ORDER_STATUS_TEXT[row.status]" :variant="PILL_VARIANT[ORDER_STATUS_TAG[row.status]] || 'muted'" />
               </template>
             </el-table-column>
-            <el-table-column :label="options?.start_label" min-width="118">
+            <el-table-column :label="options?.start_label" min-width="98">
               <template #default="{ row }">{{ row.start_date ? fmtDate(row.start_date) : '—' }}</template>
             </el-table-column>
-            <el-table-column :label="options?.end_label" min-width="118">
+            <el-table-column :label="options?.end_label" min-width="120">
               <template #default="{ row }">{{ row.due_date ? fmtDate(row.due_date) : '—' }}</template>
             </el-table-column>
-            <el-table-column :label="options?.done_label" min-width="118">
-              <template #default="{ row }">{{ row.done_date ? fmtDate(row.done_date) : '—' }}</template>
+            <el-table-column :label="options?.done_label" min-width="98">
+              <template #default="{ row }">{{ fmtDate(dept === 'electric' ? row.wire_done_date : row.done_date) }}</template>
             </el-table-column>
-            <el-table-column label="完成效率" min-width="100">
+            <el-table-column label="完成效率" min-width="72">
               <template #default="{ row }">
                 <span v-if="row.eff_pct != null" :class="effClass(row)">{{ row.eff_pct }}%</span>
                 <span v-else>—</span>
               </template>
             </el-table-column>
-            <el-table-column label="资料" min-width="104" align="center">
+            <el-table-column v-if="group.name === 'outsource' && dept === 'electric'" label="外协资料"
+                             width="106" class-name="group-actions" align="center" :show-overflow-tooltip="false">
+              <template #default="{ row }">
+                <el-button link type="primary" size="small" :icon="UploadFilled"
+                           :loading="uploadingOrderId === row.id" :disabled="uploadingOrderId !== null"
+                           @click="pickOutsourceFiles(row)">上传</el-button>
+                <el-popover v-if="row.outsource_files?.length" trigger="click" placement="bottom-end" :width="320">
+                  <template #reference>
+                    <el-button link size="small" type="primary">{{ row.outsource_files.length }} 份</el-button>
+                  </template>
+                  <div v-for="file in row.outsource_files" :key="file.id" class="outsource-file">
+                    <el-button link type="primary" :title="file.name" @click="preview(file)">{{ file.name }}</el-button>
+                    <el-button v-if="isMgr || file.uploaded_by === myUid" link size="small" :icon="Delete"
+                               :aria-label="`移除${file.name}`" @click="removeOutsourceFile(file)" />
+                  </div>
+                </el-popover>
+              </template>
+            </el-table-column>
+            <el-table-column label="资料" min-width="86" align="center" class-name="group-actions">
               <template #default="{ row }">
                 <el-button size="small" link type="primary" @click="openPack(row)">预览/下载</el-button>
               </template>
@@ -2192,6 +2259,8 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
   border-left: 3px solid var(--primary, #2563eb);
   padding: 7px 10px; font-size: 12.5px; border-radius: 0 6px 6px 0; margin: 8px 0;
 }
+.outsource-file { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 0; }
+.outsource-file > :first-child { min-width: 0; white-space: normal; text-align: left; overflow-wrap: anywhere; }
 .tc-files { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .file-chip { cursor: pointer; }
 .file-chip .dl, .file-chip .rm { margin-left: 4px; }
@@ -2250,7 +2319,7 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
 .grp-x-table :deep(.v-pill) { gap: 3px; padding-inline: 5px; }
 /* 🆕 反馈#288：分组 tab 表格横向滚动条常驻——macOS overlay 滚动条不 hover 看不到。
    el-table 内部 el-scrollbar 用 --hidden-default 抑制原生滚动条、改用它自家的自定义细条；
-   这里恢复原生横条（显式高度/底色），并隐藏自定义细条避免双条。scoped 仅本组件三个分组 tab 生效。 */
+   这里恢复原生横条（显式高度/底色），并隐藏自定义细条避免双条。scoped 仅本组件的分组表生效。 */
 .grp-x-table :deep(.el-scrollbar__wrap) { overflow-x: auto; scrollbar-width: auto; /* Firefox 恢复原生条 */ }
 .grp-x-table :deep(.el-scrollbar__wrap--hidden-default::-webkit-scrollbar) { display: block; height: 13px; }
 .grp-x-table :deep(.el-scrollbar__wrap::-webkit-scrollbar-track) { background: #eef1f5; }

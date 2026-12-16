@@ -226,23 +226,29 @@ def _valid_date(s: str) -> bool:
         return False
 
 
+_ORDER_FILES = {
+    "order_input": "input",
+    "order_start_output": "start",
+    "order_output": "output",
+    "electric_outsource": "outsource",
+}
+
+
 async def _files_of(db: AsyncSession, order_ids: list[int]) -> dict[int, dict[str, list]]:
     """批量取任务单附件并按 (order, 类别) 分组，避免 N+1。"""
     out: dict[int, dict[str, list]] = {
-        oid: {"input": [], "start": [], "output": []} for oid in order_ids
+        oid: {group: [] for group in _ORDER_FILES.values()} for oid in order_ids
     }
     if not order_ids:
         return out
     res = await db.execute(
         select(models.Attachment).where(
-            models.Attachment.biz_type.in_(
-                ("order_input", "order_start_output", "order_output")),
+            models.Attachment.biz_type.in_(tuple(_ORDER_FILES)),
             models.Attachment.biz_id.in_(order_ids),
         ).order_by(models.Attachment.id)
     )
-    group = {"order_input": "input", "order_start_output": "start", "order_output": "output"}
     for a in res.scalars().all():
-        out[a.biz_id][group[a.biz_type]].append(schemas.AttachmentOut.model_validate(a))
+        out[a.biz_id][_ORDER_FILES[a.biz_type]].append(schemas.AttachmentOut.model_validate(a))
     return out
 
 
@@ -285,6 +291,7 @@ def _order_to_out(o: models.DeptOrder, files: dict[str, list],
         input_files=files.get("input", []),
         start_files=files.get("start", []),
         output_files=files.get("output", []),
+        outsource_files=files.get("outsource", []),
         produce_groups=produce_groups,
         standard_datasheet_id=standard_datasheet_id,
         packlist_status=packlist_status,
@@ -293,20 +300,8 @@ def _order_to_out(o: models.DeptOrder, files: dict[str, list],
 
 
 # ==================== 查询 ====================
-@router.get("", response_model=List[schemas.OrderOut])
-async def list_orders(
-    dept: Optional[str] = Query(None),
-    status: Optional[str] = Query(None),
-    year: Optional[str] = Query(None),
-    proj_status: Optional[str] = Query(None),
-    month: Optional[str] = Query(None, description="YYYY-MM；按接单/制图开始(start_date)月份过滤"),
-    worker_id: Optional[int] = Query(None, description="按负责人筛选；仅负责人/管理层可用"),
-    limit: int = Query(200, ge=1, le=500),
-    current: models.User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    done_month: Annotated[Optional[str], Query(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$", description="实际完成月份 YYYY-MM")] = None,
-):
-    """工作台列表：工人=本人任务；部门负责人=本部门全量；管理层=全量（可按 dept 过滤）。"""
+def visible_orders(current: models.User, dept: Optional[str]):
+    """工作台及任务附件共用可见范围，同时返回能否管理本部门的全部订单。"""
     q = (select(models.DeptOrder)
          .join(models.Project, models.DeptOrder.project_id == models.Project.id)
          .where(models.Project.is_deleted == False))  # noqa: E712
@@ -314,28 +309,9 @@ async def list_orders(
     delivery_pids = select(models.SalesLedger.project_id).where(
         models.SalesLedger.order_type == "调货订单")
     q = q.where(models.DeptOrder.project_id.not_in(delivery_pids))
-    if year:
-        q = q.where(models.Project.code.like(f"{year}-%"))
-    # 🆕 2026-07-30 修筛选口径（举一反三排查）：工作台「进行中/已完成」下拉按**任务单状态**
-    #   （DeptOrder.status，即各 tab 状态列同源）过滤，不再按项目整体状态——否则项目已完结但
-    #   任务单未完成的行会在「已完成」筛选下以「进行中」显示（筛选与列对不上）
-    if proj_status == "已完成":
-        q = q.where(models.DeptOrder.status == "done")
-    elif proj_status == "进行中":
-        q = q.where(models.DeptOrder.status != "done")
-    if month:
-        # 按接单/制图开始月份过滤（start_date 为 'YYYY-MM-DD' 字符串，前缀匹配）
-        q = q.where(models.DeptOrder.start_date.like(f"{month}%"))
-    if done_month:
-        # 完成月份独立于项目编号年度；去年下单的项目也能在本月完成。
-        q = q.where(models.DeptOrder.status == "done",
-                    models.DeptOrder.done_date.startswith(f"{done_month}-"))
     if dept:
         _dept_or_400(dept)
         q = q.where(models.DeptOrder.dept == dept)
-    if status:
-        q = q.where(models.DeptOrder.status == status)
-
     # can_filter_worker：能看全部门的负责人/管理层才允许按指定负责人筛选；
     # 工人被强制只看自己，忽略其传入的 worker_id（防越权看他人）
     can_filter_worker = False
@@ -359,6 +335,43 @@ async def list_orders(
             q = q.where(models.DeptOrder.worker_id == current.id)
         else:
             can_filter_worker = True
+
+    return q, can_filter_worker
+
+
+@router.get("", response_model=List[schemas.OrderOut])
+async def list_orders(
+    dept: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    year: Optional[str] = Query(None),
+    proj_status: Optional[str] = Query(None),
+    month: Optional[str] = Query(None, description="YYYY-MM；按接单/制图开始(start_date)月份过滤"),
+    worker_id: Optional[int] = Query(None, description="按负责人筛选；仅负责人/管理层可用"),
+    limit: int = Query(200, ge=1, le=500),
+    current: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    done_month: Annotated[Optional[str], Query(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$", description="实际完成月份 YYYY-MM")] = None,
+):
+    """工作台列表：工人=本人任务；部门负责人=本部门全量；管理层=全量（可按 dept 过滤）。"""
+    q, can_filter_worker = visible_orders(current, dept)
+    if year:
+        q = q.where(models.Project.code.like(f"{year}-%"))
+    # 🆕 2026-07-30 修筛选口径（举一反三排查）：工作台「进行中/已完成」下拉按**任务单状态**
+    #   （DeptOrder.status，即各 tab 状态列同源）过滤，不再按项目整体状态——否则项目已完结但
+    #   任务单未完成的行会在「已完成」筛选下以「进行中」显示（筛选与列对不上）
+    if proj_status == "已完成":
+        q = q.where(models.DeptOrder.status == "done")
+    elif proj_status == "进行中":
+        q = q.where(models.DeptOrder.status != "done")
+    if month:
+        # 按接单/制图开始月份过滤（start_date 为 'YYYY-MM-DD' 字符串，前缀匹配）
+        q = q.where(models.DeptOrder.start_date.like(f"{month}%"))
+    if done_month:
+        # 完成月份独立于项目编号年度；去年下单的项目也能在本月完成。
+        q = q.where(models.DeptOrder.status == "done",
+                    models.DeptOrder.done_date.startswith(f"{done_month}-"))
+    if status:
+        q = q.where(models.DeptOrder.status == status)
 
     if worker_id and can_filter_worker:
         q = q.where(models.DeptOrder.worker_id == worker_id)
@@ -1385,7 +1398,7 @@ async def delete_order(
     # 2) 删除订单关联附件（DB 行 + 磁盘文件），避免孤儿文件
     ar = await db.execute(select(models.Attachment).where(
         models.Attachment.biz_id == oid,
-        models.Attachment.biz_type.in_(("order_input", "order_start_output", "order_output")),
+        models.Attachment.biz_type.in_(tuple(_ORDER_FILES)),
     ))
     for a in ar.scalars().all():
         await delete_attachment_file(db, a)

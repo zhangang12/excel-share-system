@@ -23,6 +23,7 @@ from sqlalchemy import select
 from ..database import get_db
 from .. import models, schemas
 from ..config import settings
+from ..dept_config import OUTSOURCE_WORKERS
 from ..deps import get_current_user
 from ..utils import write_audit
 from .quality_router import authorize_report
@@ -33,6 +34,7 @@ router = APIRouter(prefix="/api/attachments", tags=["附件"])
 ALLOWED_BIZ_TYPES = {
     "contract", "invoice_apply", "invoice",
     "order_input", "order_start_output", "order_output",
+    "electric_outsource",  # 电工外协资料，独立于销售下发、采购清单和物流电路图
     "ship_doc", "ship_list", "aftersales_mat", "purchase_list", "misc",
     "user_feedback",  # 🆕 用户反馈截图
     "payment_voucher",  # 🆕 请款付款凭证
@@ -87,6 +89,8 @@ async def save_upload(
     content = await file.read()
     if not content and biz_type == "quality_report":
         raise HTTPException(400, "质检验收单不能为空文件")
+    if not content and biz_type == "electric_outsource":
+        raise HTTPException(400, "外协资料不能为空文件")
     if len(content) > settings.max_upload_size:
         raise HTTPException(413, "文件过大")
     if biz_type == "wh_packlist_photo":
@@ -171,6 +175,28 @@ async def _authorize_packlist_photo(db: AsyncSession, user: models.User, project
         raise HTTPException(404, "该项目没有可用的仓库发货清单")
 
 
+async def _electric_order(db: AsyncSession, user: models.User, order_id: Optional[int], *, write=False):
+    # 改派后，历史资料随任务转交。上传时按最新负责人重新判断是否仍是外协单。
+    from .orders_router import visible_orders
+
+    if order_id is None:
+        raise HTTPException(400, "外协资料必须关联电工任务单")
+    stmt, can_manage = visible_orders(user, "electric")
+    stmt = stmt.where(models.DeptOrder.id == order_id)
+    external = OUTSOURCE_WORKERS.get("electric", ())
+    if write:
+        if not can_manage or user.username in external:
+            raise HTTPException(403, "仅电工部负责人或管理层可维护外协资料")
+        stmt = stmt.with_for_update(of=(models.Project, models.DeptOrder))
+    order = await db.scalar(stmt)
+    if order is None:
+        raise HTTPException(404, "没有可访问的电工任务单")
+    if write and (order.status not in ("assigned", "in_progress", "done")
+                  or not order.worker or order.worker.username not in external):
+        raise HTTPException(409, "该任务当前不属于外协订单，请刷新工作台")
+    return order
+
+
 async def _authorize_attachment_read(db: AsyncSession, user: models.User, biz_type: str, biz_id: Optional[int]):
     if biz_type == "sales_note":
         await _authorize_sales_note(db, user, biz_id)
@@ -178,6 +204,8 @@ async def _authorize_attachment_read(db: AsyncSession, user: models.User, biz_ty
         await authorize_report(db, user, biz_id)
     elif biz_type == "wh_packlist_photo":
         await _authorize_packlist_photo(db, user, biz_id)
+    elif biz_type == "electric_outsource":
+        await _electric_order(db, user, biz_id)
 
 
 @router.post("", response_model=schemas.AttachmentOut)
@@ -202,6 +230,9 @@ async def upload(
     elif biz_type == "wh_packlist_photo":
         await _authorize_packlist_photo(db, current, biz_id, write=True)
         project_id, kind = biz_id, None
+    elif biz_type == "electric_outsource":
+        order = await _electric_order(db, current, biz_id, write=True)
+        project_id, kind = order.project_id, None
     a = await save_upload(
         db, file, biz_type=biz_type, biz_id=biz_id, kind=kind,
         project_id=project_id, user=current,
@@ -312,6 +343,8 @@ async def remove(
         await _authorize_sales_note(db, current, a.biz_id)
     elif a.biz_type == "wh_packlist_photo":
         await _authorize_packlist_photo(db, current, a.biz_id, write=True)
+    elif a.biz_type == "electric_outsource":
+        await _electric_order(db, current, a.biz_id, write=True)
     elif a.biz_type == "quality_report":
         await authorize_report(db, current, a.biz_id, write=True)
         # 拿到任务锁后重读，装配撤回可能已将这份验收单转为历史记录。

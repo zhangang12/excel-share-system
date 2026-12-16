@@ -212,6 +212,7 @@ class OrderOut(BaseModel):
     input_files: list[AttachmentOut] = []
     start_files: list[AttachmentOut] = []
     output_files: list[AttachmentOut] = []
+    outsource_files: list[AttachmentOut] = Field(default_factory=list)  # 电工外协资料，随任务保留
     produce_groups: Optional[list[ProduceGroupBrief]] = None  # 🆕 仅生产单：钣金/装配两组预计完成
     standard_datasheet_id: Optional[int] = None  # 🆕 #6 所属项目「标准件清单」数据表 id（电工部只读引用）
     material_locations: list[str] = []  # 🆕 #204 本项目材料所在库位（仓库收货入库时填,同步到设计/电工工作台）

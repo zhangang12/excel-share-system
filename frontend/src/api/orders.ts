@@ -9,6 +9,7 @@ export interface OrderAttachment {
   name: string
   ext?: string | null
   size: number
+  uploaded_by?: number | null
   created_at: string
 }
 
@@ -43,6 +44,7 @@ export interface DeptOrder {
   input_files: OrderAttachment[]
   start_files: OrderAttachment[]
   output_files: OrderAttachment[]
+  outsource_files?: OrderAttachment[]
   produce_groups?: { group: string; name: string; due_date?: string | null; done_date?: string | null
                      worker_id?: number | null; worker_name?: string | null }[] | null
   standard_datasheet_id?: number | null   // 🆕 #6 电工部只读引用标准件清单
@@ -109,6 +111,15 @@ export const ordersApi = {
     files.forEach((f) => fd.append('files', f))
     return http.post<OrderAttachment[]>(`/orders/${id}/input-files`, fd).then((r) => r.data)
   },
+
+  uploadOutsourceFile: (id: number, file: File) => {
+    const body = new FormData()
+    body.append('biz_type', 'electric_outsource')
+    body.append('biz_id', String(id))
+    body.append('file', file)
+    return http.post<OrderAttachment>('/attachments', body).then(r => r.data)
+  },
+  removeOutsourceFile: (fileId: number) => http.delete(`/attachments/${fileId}`),
 
   removeAttachment: (id: number, attId: number) =>
     http.delete(`/orders/${id}/attachments/${attId}`).then((r) => r.data),
