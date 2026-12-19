@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Edit, Delete, Upload, Setting, Search, Download } from '@element-plus/icons-vue'
@@ -28,8 +28,11 @@ const myPerms = ref<Record<string, { can_view: boolean; can_edit: boolean }>>({}
 const tableRef = ref()
 const { height: tableHeight } = useTableHeight(tableRef)
 
-// 分页
-const pageSize = ref(20)
+// 分页（#482 默认固定 100 条/页，并记住用户选择）
+const PAGE_SIZE_KEY = 'overview_page_size'
+const _savedSize = Number(localStorage.getItem(PAGE_SIZE_KEY))
+const pageSize = ref([10, 20, 50, 100].includes(_savedSize) ? _savedSize : 100)
+watch(pageSize, (v) => { try { localStorage.setItem(PAGE_SIZE_KEY, String(v)) } catch { /* 忽略 */ } })
 const currentPage = ref(1)
 
 const isAdmin = computed(() => auth.hasRole('admin', 'manager'))

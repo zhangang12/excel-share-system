@@ -7,7 +7,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Document, Download, Close, UploadFilled, Check, RefreshLeft, Switch as SwitchIcon, Lock,
-  Promotion, CircleCheck, Delete, View, Van, Plus, EditPen,
+  Promotion, CircleCheck, Delete, View, Van, Plus, EditPen, ArrowDown,
 } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import {
@@ -429,6 +429,21 @@ function canDesignDone(o: DeptOrder) {
   return o.status === 'in_progress'
 }
 async function doDesignDone(o: DeptOrder) {
+  // #481 防呆：上传与推送分离(#303)，若仍有待推送图纸直接完成，生产/采购端会全显示「待推送」
+  const pendingKinds = (options.value?.start_outputs || [])
+    .map(so => ({ label: so.label, n: unpushedOf(o, so.k) }))
+    .filter(x => x.n > 0)
+  if (pendingKinds.length) {
+    const total = pendingKinds.reduce((s, x) => s + x.n, 0)
+    const detail = pendingKinds.map(x => `${x.label} ${x.n}份`).join('、')
+    try {
+      await ElMessageBox.confirm(
+        `本单还有 ${total} 份资料处于「待推送」状态（${detail}），未推送下游（生产/采购）看不到。\n建议先点「取消」返回推送，确认不需要推送再点「仍然完成」。`,
+        '有资料未推送',
+        { type: 'warning', confirmButtonText: '仍然完成', cancelButtonText: '取消（去推送）' },
+      )
+    } catch { return }
+  }
   markingDesignDone.value = o.id
   try {
     const r: any = await ordersApi.markDesignDone(o.id)
@@ -842,6 +857,13 @@ async function doComplete() {
 }
 
 // ---- 负责人：分派 / 作废 / 换人 / 改回 ----
+function handleTrackCmd(cmd: string, row: DeptOrder) {
+  if (cmd === 'dispatch') openDispatch(row)
+  else if (cmd === 'reassign') openReassign(row)
+  else if (cmd === 'reopen') doReopen(row)
+  else if (cmd === 'void') doVoid(row)
+  else if (cmd === 'delete') doDelete(row)
+}
 const assignSel = ref<Record<number, number | null>>({})
 const assigning = ref<number | null>(null)
 async function doAssign(o: DeptOrder) {
@@ -1521,26 +1543,41 @@ watch(activeTab, (v) => { if (v === 'preq') loadPurchReqs() })
                 <el-button size="small" link type="primary" @click="openPack(row)">预览/下载</el-button>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="330" fixed="right" :show-overflow-tooltip="false">
+            <el-table-column label="操作" width="110" fixed="right" align="center" :show-overflow-tooltip="false">
               <template #default="{ row }">
-                <!-- 🆕 反馈#399 的续：派发按钮原来只在「待分派」页签，单子一派出去就离开那个列表，
-                     漏派的组（2026-067 只派了钣金+封板、装配组漏了）此后再也没有入口补。
-                     后端 dispatch 本来就是幂等的（已有的组改人、缺的组新建），把同一个弹窗挂这儿即可。
-                     缺组时按钮标红提示，主管一眼看得出哪张单没派全。 -->
-                <template v-if="isProduce && !['done', 'voided'].includes(row.status)">
-                  <el-button size="small" :icon="Promotion"
-                             :type="missingGroups(row).length ? 'warning' : 'default'"
-                             @click="openDispatch(row)">
-                    {{ missingGroups(row).length ? `补派${missingGroups(row).join('/')}` : '改派分组' }}
+                <!-- #480 操作按钮收进隐藏式下拉菜单；保留各角色/状态原有动作 -->
+                <el-dropdown trigger="click" placement="bottom-end"
+                             @command="(cmd: string) => handleTrackCmd(cmd, row)">
+                  <el-button size="small"
+                             :type="isProduce && !['done', 'voided'].includes(row.status) && missingGroups(row).length ? 'warning' : 'default'">
+                    操作<el-icon class="el-icon--right"><ArrowDown /></el-icon>
                   </el-button>
-                </template>
-                <el-button v-if="['assigned', 'in_progress'].includes(row.status) && !isProduce"
-                           size="small" :icon="SwitchIcon" @click="openReassign(row)">换人</el-button>
-                <el-button v-if="row.status === 'done'" size="small" :icon="RefreshLeft" @click="doReopen(row)">改回</el-button>
-                <el-button v-if="!['done', 'voided'].includes(row.status)" size="small" type="danger" plain
-                           @click="doVoid(row)">作废</el-button>
-                <!-- 🆕 管理层直接删除任务单（含已作废残留）：彻底删除、不留痕 -->
-                <el-button v-if="isMgr" size="small" type="danger" :icon="Delete" @click="doDelete(row)">删除</el-button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <!-- 🆕 反馈#399 的续：补派/改派分组 -->
+                      <el-dropdown-item v-if="isProduce && !['done', 'voided'].includes(row.status)" command="dispatch">
+                        <el-icon><Promotion /></el-icon>
+                        {{ missingGroups(row).length ? `补派${missingGroups(row).join('/')}` : '改派分组' }}
+                      </el-dropdown-item>
+                      <el-dropdown-item v-if="['assigned', 'in_progress'].includes(row.status) && !isProduce" command="reassign">
+                        <el-icon><SwitchIcon /></el-icon>换人
+                      </el-dropdown-item>
+                      <el-dropdown-item v-if="row.status === 'done'" command="reopen">
+                        <el-icon><RefreshLeft /></el-icon>改回
+                      </el-dropdown-item>
+                      <el-dropdown-item v-if="!['done', 'voided'].includes(row.status)" command="void" divided
+                                        style="color: var(--el-color-danger)">
+                        作废
+                      </el-dropdown-item>
+                      <!-- 🆕 管理层直接删除任务单（含已作废残留）：彻底删除、不留痕 -->
+                      <el-dropdown-item v-if="isMgr" command="delete"
+                                        :divided="!(!['done', 'voided'].includes(row.status))"
+                                        style="color: var(--el-color-danger)">
+                        <el-icon><Delete /></el-icon>删除
+                      </el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
               </template>
             </el-table-column>
           </el-table>
