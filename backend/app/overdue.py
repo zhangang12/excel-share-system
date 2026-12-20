@@ -447,6 +447,97 @@ async def scan_personal_todos(db: AsyncSession) -> dict:
     return {"scanned": len(todos), "notified": notified}
 
 
+async def scan_pipeline_alerts(db: AsyncSession, *, force: bool = False) -> dict:
+    """🆕 机器输送线红/黄灯每日汇总提醒（每人每天最多 1 条汇总，不刷屏）：
+    - 仅在北京时间 09:00–19:00 推送（避免夜间发版重启容器时把全公司企微震醒）。
+    - 负责人：收到当前卡在自己手里的红/黄灯机器汇总（按最急第 1 条置顶，默认只看正式客户单不含备机）。
+    - 管理层（manager）：当全厂有红灯滞留机器时，每天汇总推 1 条（列出前 5 台最急红灯）。
+    幂等键 = (biz_type='pipeline_daily_digest', biz_id=user_id, 当日)。"""
+    from .routers.pipeline_router import build_pipeline_board
+
+    now_cn = datetime.now(_CN_TZ)
+    if not force and not (9 <= now_cn.hour < 19):
+        log.info("[scan_pipeline_alerts] 业务时间 %02d 时不在 09-19 点，跳过推送", now_cn.hour)
+        return {"scanned": 0, "notified": 0, "skipped": "off_hours"}
+
+    today_s = now_cn.date().isoformat()
+    board = await build_pipeline_board(db, None, include_spare=False)
+    if not board.items:
+        return {"scanned": 0, "notified": 0}
+
+    # 按负责人聚合其名下红/黄灯机器
+    by_uid: dict[int, list[tuple[int, float, str]]] = {}
+    red_summary: list[str] = []
+    for item in board.items:
+        if item.level == "bad":
+            d_txt = f"{item.blocker_days:.1f}天" if item.blocker_days is not None else ""
+            red_summary.append(f"{item.code}({item.blocker_label}·{item.blocker_owner} {d_txt})")
+        for st in item.stages:
+            if st.state not in ("bad", "warn"):
+                continue
+            sev = 2 if st.state == "bad" else 1
+            d_val = st.days or 0.0
+            tag = "红灯" if st.state == "bad" else "黄灯"
+            line = f"{item.code} {item.name}（{st.label}·{tag} {d_val:.1f}天）"
+            for uid in st.owner_ids:
+                by_uid.setdefault(uid, []).append((sev, d_val, line))
+
+    notified = 0
+    for uid, entries in by_uid.items():
+        r2 = await db.execute(
+            select(models.Message.created_at).where(
+                models.Message.biz_type == "pipeline_daily_digest",
+                models.Message.biz_id == uid,
+            )
+        )
+        if any(ts and _cn_date(ts) == today_s for (ts,) in r2.all()):
+            continue
+        entries.sort(key=lambda x: (-x[0], -x[1]))
+        # 同项目去重
+        seen: list[str] = []
+        for _, _, ln in entries:
+            if ln not in seen:
+                seen.append(ln)
+        top = "；".join(seen[:3])
+        more = f" 等共 {len(seen)} 台" if len(seen) > 3 else ""
+        await push_message(
+            db, to_user_id=uid, kind="warn",
+            text=f"【输送线滞留提醒】当前卡在你这里：{top}{more}。请打开系统查看置顶输送线并处理或填写卡点说明。",
+            biz_type="pipeline_daily_digest", biz_id=uid,
+        )
+        notified += 1
+
+    # 红灯抄送管理层（manager，每人每天 1 条汇总）
+    if red_summary:
+        mgrs = (await db.execute(
+            select(models.User.id)
+            .join(models.UserRole, models.UserRole.user_id == models.User.id)
+            .join(models.Role, models.Role.id == models.UserRole.role_id)
+            .where(models.User.is_active == True, models.Role.code == "manager")  # noqa: E712
+        )).scalars().all()
+        top_r = "；".join(red_summary[:5])
+        more_r = f" 等共 {len(red_summary)} 台" if len(red_summary) > 5 else ""
+        for mid in set(mgrs):
+            r2 = await db.execute(
+                select(models.Message.created_at).where(
+                    models.Message.biz_type == "pipeline_red_mgr_digest",
+                    models.Message.biz_id == mid,
+                )
+            )
+            if any(ts and _cn_date(ts) == today_s for (ts,) in r2.all()):
+                continue
+            await push_message(
+                db, to_user_id=mid, kind="warn",
+                text=f"【输送线红灯汇总】全厂现有 {len(red_summary)} 台机器红灯滞留：{top_r}{more_r}。",
+                biz_type="pipeline_red_mgr_digest", biz_id=mid,
+            )
+            notified += 1
+
+    if notified:
+        log.info("[scan_pipeline_alerts] 推送 %d 条输送线汇总提醒（在制 %d 台）", notified, len(board.items))
+    return {"scanned": len(board.items), "notified": notified}
+
+
 def _try_acquire_scheduler_lock():
     """多 worker(uvicorn --workers N)部署时用 flock 保证只有一个进程跑周期扫描：
     否则 N 个 worker 同时醒来会同时通过 messages 表的当日去重检查(check-then-act 竞态)，
@@ -511,4 +602,9 @@ async def overdue_scheduler(interval_hours: int = 12) -> None:
                 await scan_personal_todos(db)   # 🆕 #363 个人待办到期当天推一次
         except Exception as e:  # noqa: BLE001
             log.warning("scan_personal_todos 失败: %s", e)
+        try:
+            async with SessionLocal() as db:
+                await scan_pipeline_alerts(db)  # 🆕 输送线红黄灯每日汇总提醒
+        except Exception as e:  # noqa: BLE001
+            log.warning("scan_pipeline_alerts 失败: %s", e)
         await asyncio.sleep(interval_hours * 3600)

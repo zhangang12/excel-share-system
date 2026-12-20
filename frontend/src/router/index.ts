@@ -102,6 +102,12 @@ const router = createRouter({
           meta: { menuKey: 'logistics' },
         },
         {
+          path: 'pipeline',
+          name: 'pipeline',
+          component: () => import('@/views/PipelineView.vue'),
+          meta: { menuKey: 'pipeline' },
+        },
+        {
           path: 'sheet',
           name: 'sheet',
           component: () => import('@/views/SheetMetalView.vue'),
@@ -184,6 +190,12 @@ const router = createRouter({
           meta: { menuKey: 'gate-config' },
         },
       ],
+    },
+    {
+      path: '/pipeline/screen',
+      name: 'pipeline-screen',
+      component: () => import('@/views/PipelineScreenView.vue'),
+      meta: { menuKey: 'pipeline' },
     },
   ],
 })

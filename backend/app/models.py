@@ -1355,3 +1355,24 @@ class AgentChatLog(Base):
     rendered: Mapped[Optional[bool]] = mapped_column()                         # 明细是不是由代码渲染出来了
     answer_chars: Mapped[Optional[int]] = mapped_column()                      # 回答字数（未截断前的真实长度）
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+# ---------- 🆕 机器输送线卡点说明 / 防推诿留痕（pipeline_router） ----------
+class PipelineStageNote(Base):
+    """🆕 机器输送线黄/红灯卡点说明：负责人二选一打卡（本部门在赶填承诺日期 / 被上游卡住指认上游站）。
+    表由 Base.metadata.create_all 自动创建，无需迁移脚本。"""
+    __tablename__ = "pipeline_stage_notes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
+    stage: Mapped[str] = mapped_column(String(24), index=True)          # design/purchase/produce/electric/quality/ship
+    kind: Mapped[str] = mapped_column(String(16))                       # self / upstream
+    upstream_stage: Mapped[Optional[str]] = mapped_column(String(24))   # 被上游卡住时指认的上游站
+    promised_date: Mapped[Optional[str]] = mapped_column(String(10))    # 本部门在赶时的承诺完成日 YYYY-MM-DD
+    note: Mapped[Optional[str]] = mapped_column(String(200))            # 一句话原因说明
+    created_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), index=True)
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    creator: Mapped[Optional["User"]] = relationship(lazy="joined", foreign_keys=[created_by])

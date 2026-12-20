@@ -10,12 +10,13 @@ import {
   Key, SwitchButton, Grid, Lock, Refresh,
   Suitcase, EditPen, Lightning, SetUp, Scissor, ShoppingCart,
   Box, Van, Money, Service, TrendCharts, Bell, Stamp, ChatDotRound, ChatLineRound,
-  Aim, Checked, Collection, Avatar, MagicStick, Monitor, CircleCheck,
+  Aim, Checked, Collection, Avatar, MagicStick, Monitor, CircleCheck, Connection,
 } from '@element-plus/icons-vue'
 import { messagesApi } from '@/api/messages'
 import { userFeedbackApi } from '@/api/userFeedback'
 import HelperFloating from '@/components/HelperFloating.vue'
 import ManagementTodoFloating from '@/components/ManagementTodoFloating.vue'
+import PipelineTopBar from '@/components/PipelineTopBar.vue'
 
 const router = useRouter()
 const route = useRoute()
@@ -26,6 +27,7 @@ const MENU_ICONS: Record<string, any> = {
   sales: Suitcase, leads: Aim, design: EditPen, electric: Lightning, produce: SetUp,
   quality: CircleCheck,
   sheet: Scissor, purchase: ShoppingCart, warehouse: Box, logistics: Van,
+  pipeline: Connection,
   finance: Money, aftersales: Service, report: TrendCharts, messages: Bell,
   approve: Stamp, wxbind: ChatDotRound, 'user-feedback': ChatLineRound, oa: Checked,
   hr: Avatar,   // 🆕 人事部
@@ -305,6 +307,7 @@ onUnmounted(() => {
     </aside>
 
     <main class="main">
+      <PipelineTopBar />
       <router-view />
     </main>
 

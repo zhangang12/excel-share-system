@@ -30,6 +30,7 @@ MENU_DEFS: list[dict] = [
     {"key": "purchase_mgmt", "label": "采购管理"},   # 含采购部/明细/账目/请款/报表
     {"key": "warehouse",  "label": "仓库"},
     {"key": "logistics",  "label": "物流发货部"},
+    {"key": "pipeline",   "label": "输送线看板"},  # 🆕 单台机器7站输送线可视化看板（全员可见，只显大方向）
     {"key": "finance",    "label": "财务部"},
     {"key": "aftersales", "label": "售后部"},
     {"key": "hr",         "label": "人事部"},   # 🆕 一期:员工花名册+部门月度工资总额(hr+管理层)
@@ -162,7 +163,7 @@ def user_menu_keys(user: models.User) -> list[str]:
     if codes & {"admin", "manager"}:
         return _ALL_KEYS + _ADMIN_KEYS
     configured = user.menus if user.menus is not None else DEFAULT_ACCOUNT_MENUS
-    return canonical_menu_order(set(configured) | {"agent"})
+    return canonical_menu_order(set(configured) | {"agent", "pipeline"})
 
 
 def user_can_view_detail(user: models.User) -> bool:

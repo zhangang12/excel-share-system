@@ -34,6 +34,7 @@ const router = createRouter({
     //   业务选「底部我的」而不是「首页」，意思就是别挤首页；H5 没有底部导航，
     //   于是入口放首页顶栏，意图一样落到。
     { path: '/todos', name: 'todos', component: () => import('./H5TodoView.vue') },
+    { path: '/pipeline', name: 'pipeline', component: () => import('./H5PipelineView.vue') },
     // 🆕 2026-09-23 推广到全公司：APP 里原来没有改密码的地方，
     //   而管理员建号/重置密码后后端会置 password_must_change —— 网页端拦，手机端既不拦也没页面。
     { path: '/password', name: 'password', component: () => import('./H5PasswordView.vue') },

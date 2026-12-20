@@ -15,6 +15,7 @@ import { useRouter } from 'vue-router'
 import { http, errText } from './http'
 import { toast, uiConfirm, uiPrompt, uiActions } from './ui'
 import { clearSession, displayName } from './session'
+import H5PipelineNoteSheet, { type H5PipelineItem } from './H5PipelineNoteSheet.vue'
 
 interface Tile {
   key: string; label: string; desc?: string; glyph?: string
@@ -34,6 +35,51 @@ interface BriefItem { title: string; why: string; action: string; card: string; 
   /** 没有 card 的条目（比如仓库缺料）点了要问什么。见 briefing.py 的 "ask" */
   ask?: string }
 const brief = ref<{ items: BriefItem[]; rest: number } | null>(null)
+// 🆕 首页第一条强制置顶：在制机器输送线（不可在「定制」里删除）
+interface H5PipelineBoard {
+  items: H5PipelineItem[]
+  counts: { bad: number; warn: number; ok: number; total: number }
+  mine_counts: { bad: number; warn: number; ok: number; total: number }
+  pinned?: H5PipelineItem | null
+  is_manager: boolean
+}
+const plBoard = ref<H5PipelineBoard | null>(null)
+const plSheetOpen = ref(false)
+const plSheetItem = ref<H5PipelineItem | null>(null)
+const plSheetStage = ref<string | null>(null)
+const plSheetKind = ref<'self' | 'upstream'>('self')
+
+const PL_SEG_COLOR: Record<string, string> = {
+  done: '#a7d8bf', ok: '#2A7A52', warn: '#A96A08', bad: '#C4362F', idle: '#cfd5dd',
+}
+const plShowCard = computed(() => {
+  if (!plBoard.value || !plBoard.value.items.length) return false
+  return plBoard.value.is_manager
+    ? (plBoard.value.counts.bad + plBoard.value.counts.warn > 0 || plBoard.value.counts.total > 0)
+    : (plBoard.value.mine_counts.total > 0 || plBoard.value.counts.bad > 0)
+})
+const plIsOwnerMode = computed(() =>
+  Boolean(plBoard.value && !plBoard.value.is_manager && plBoard.value.mine_counts.total > 0),
+)
+const plCards = computed<H5PipelineItem[]>(() => {
+  if (!plBoard.value) return []
+  if (plIsOwnerMode.value) {
+    return plBoard.value.items.filter(x => x.is_mine).slice(0, 2)
+  }
+  const urgent = plBoard.value.items.filter(x => x.level !== 'ok')
+  return (urgent.length ? urgent : plBoard.value.items).slice(0, 3)
+})
+async function loadPipeline() {
+  try {
+    plBoard.value = (await http.get('/pipeline/board')).data
+  } catch { /* 不拖垮首页 */ }
+}
+function openPlSheet(it: H5PipelineItem, kind: 'self' | 'upstream') {
+  plSheetItem.value = it
+  plSheetStage.value = !plBoard.value?.is_manager && it.my_stage ? it.my_stage : it.blocker_stage
+  plSheetKind.value = kind
+  plSheetOpen.value = true
+}
 const editing = ref(false)
 const saving = ref(false)
 const err = ref('')
@@ -168,11 +214,11 @@ async function loadTodoCount() {
 }
 
 function refreshOnReturn() {
-  // 🆕 切后台再回来 / 从别的页面返回：角标和待批数悄悄刷新，不打扰
-  if (document.visibilityState === 'visible') { loadTodoCount(); load() }
+  // 🆕 切后台再回来 / 从别的页面返回：角标、待批数与置顶输送线悄悄刷新，不打扰
+  if (document.visibilityState === 'visible') { loadTodoCount(); load(); loadPipeline() }
 }
 onMounted(() => {
-  load(); loadTodoCount()
+  load(); loadTodoCount(); loadPipeline()
   document.addEventListener('visibilitychange', refreshOnReturn)
 })
 onUnmounted(() => document.removeEventListener('visibilitychange', refreshOnReturn))
@@ -210,6 +256,68 @@ onUnmounted(() => document.removeEventListener('visibilitychange', refreshOnRetu
         <div v-else class="edithint">拖不了就用箭头调顺序；「+ 常问的话」把你自己的问题存成卡片</div>
 
         <p v-if="err" class="err">{{ err }}</p>
+
+        <!-- 🆕 第一条强制置顶：在制机器输送线（打开即见，不可通过定制移除） -->
+        <section
+          v-if="plShowCard && !editing && plBoard"
+          class="pl-pin"
+          :class="{ 'pl-pin--red': plIsOwnerMode && plBoard.mine_counts.bad > 0 }"
+        >
+          <div class="pl-pin-hd">
+            <span class="pl-pin-ttl">{{ plIsOwnerMode ? '卡在你这里' : '在制机器' }}</span>
+            <span class="pl-pin-stat">
+              <template v-if="plIsOwnerMode">
+                <b class="pl-red">{{ plBoard.mine_counts.bad }} 红</b> ·
+                <b class="pl-warn">{{ plBoard.mine_counts.warn }} 黄</b>
+              </template>
+              <template v-else>
+                <b class="pl-red">{{ plBoard.counts.bad }} 红</b> ·
+                <b class="pl-warn">{{ plBoard.counts.warn }} 黄</b> ·
+                共 {{ plBoard.counts.total }} 台
+              </template>
+            </span>
+          </div>
+
+          <div v-for="(it, idx) in plCards" :key="it.project_id" class="pl-row">
+            <div class="pl-row-top" @click="router.push({ name: 'pipeline' })">
+              <div class="pl-r1">
+                <span class="pl-code">{{ it.code }} {{ it.name }}</span>
+                <span class="pl-tag" :class="`pl-tag--${plIsOwnerMode ? (it.my_stage_level || it.level) : it.level}`">
+                  {{ (plIsOwnerMode ? (it.my_stage_level || it.level) : it.level) === 'bad' ? '红灯' : (plIsOwnerMode ? (it.my_stage_level || it.level) : it.level) === 'warn' ? '黄灯' : '正常' }}
+                </span>
+              </div>
+              <div class="pl-r2">
+                <template v-if="plIsOwnerMode && it.my_stage_label">
+                  {{ it.my_stage_label }}已停
+                  <b :class="(it.my_stage_level || it.level) === 'bad' ? 'pl-red' : 'pl-warn'">
+                    {{ (it.my_stage_days ?? it.blocker_days ?? 0).toFixed(1) }} 天
+                  </b>
+                  <span v-if="it.deliver_date"> · 交期 {{ it.deliver_date.slice(5) }}</span>
+                </template>
+                <template v-else-if="it.level !== 'ok'">
+                  卡在 <b :class="it.level === 'bad' ? 'pl-red' : 'pl-warn'">{{ it.blocker_label }} · {{ it.blocker_owner }}</b>
+                  <template v-if="it.blocker_days != null"> 已 {{ it.blocker_days.toFixed(1) }} 天</template>
+                </template>
+                <template v-else>
+                  <span class="pl-good">各站正常推进中</span>
+                </template>
+              </div>
+              <div class="pl-seg7">
+                <span v-for="s in it.stages" :key="s.key" :style="{ background: PL_SEG_COLOR[s.state] || '#cfd5dd' }"></span>
+              </div>
+            </div>
+
+            <!-- 置顶第 1 条直接给负责人两个核心按钮：被上游卡住 / 填完成日期 -->
+            <div v-if="idx === 0 && (plIsOwnerMode || it.level !== 'ok')" class="pl-ops">
+              <button type="button" class="pl-btn-ghost" @click.stop="openPlSheet(it, 'upstream')">被上游卡住</button>
+              <button type="button" class="pl-btn-primary" @click.stop="openPlSheet(it, 'self')">填完成日期</button>
+            </div>
+          </div>
+
+          <button type="button" class="pl-more" @click="router.push({ name: 'pipeline' })">
+            查看全部 {{ plBoard.counts.total }} 台 ›
+          </button>
+        </section>
 
         <!-- 今天该管的：排过序、带理由，比「有多少件待办」有用得多 -->
         <section v-if="brief && !editing" class="brief">
@@ -293,6 +401,15 @@ onUnmounted(() => document.removeEventListener('visibilitychange', refreshOnRetu
         </button>
       </footer>
     </div>
+
+    <H5PipelineNoteSheet
+      :open="plSheetOpen"
+      :item="plSheetItem"
+      :default-stage="plSheetStage"
+      :default-kind="plSheetKind"
+      @close="plSheetOpen = false"
+      @saved="loadPipeline"
+    />
   </div>
 </template>
 
@@ -456,5 +573,58 @@ onUnmounted(() => document.removeEventListener('visibilitychange', refreshOnRetu
   width: 40px; height: 40px; border-radius: 50%; flex: none; display: grid; place-items: center;
   background: var(--h5-grad-btn); color: #fff; font-size: 16px; font-weight: 700;
   box-shadow: var(--h5-sh-btn-sm);
+}
+
+/* 🆕 首页第 1 条置顶输送线卡（h5-tokens.css 原厂玻璃态） */
+.pl-pin {
+  margin-bottom: 12px;
+  background: rgba(255,255,255,.86);
+  border: 1px solid rgba(255,255,255,.92);
+  border-radius: var(--h5-r-card);
+  box-shadow: var(--h5-sh-card);
+  padding: 12px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.pl-pin--red {
+  box-shadow: 0 0 0 1.5px rgba(196,54,47,.32), var(--h5-sh-card);
+}
+.pl-pin-hd { display: flex; align-items: center; justify-content: space-between; padding: 0 2px }
+.pl-pin-ttl { font-size: 13px; font-weight: 700; color: var(--h5-ink) }
+.pl-pin-stat { font-size: 11.5px; color: var(--h5-ink-2) }
+.pl-red { color: var(--h5-danger) }
+.pl-warn { color: var(--h5-warn) }
+.pl-good { color: var(--h5-good) }
+
+.pl-row {
+  background: rgba(255,255,255,.62);
+  border: 1px solid rgba(255,255,255,.82);
+  border-radius: 12px;
+  padding: 10px 11px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.pl-row-top { display: flex; flex-direction: column; gap: 5px; cursor: pointer }
+.pl-r1 { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+.pl-code { font-size: 12.5px; font-weight: 700; color: var(--h5-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.pl-tag { flex: none; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px }
+.pl-tag--bad { background: rgba(196,54,47,.12); color: var(--h5-danger) }
+.pl-tag--warn { background: rgba(169,106,8,.13); color: var(--h5-warn) }
+.pl-tag--ok { background: rgba(42,122,82,.12); color: var(--h5-good) }
+.pl-r2 { font-size: 12px; color: var(--h5-ink-2) }
+.pl-seg7 { display: flex; gap: 3px; padding-top: 1px }
+.pl-seg7 span { flex: 1; height: 5px; border-radius: 3px }
+
+.pl-ops { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding-top: 2px }
+.pl-btn-ghost {
+  background: rgba(255,255,255,.88); border: 1px solid rgba(43,110,246,.28); color: var(--h5-blue);
+  border-radius: 10px; padding: 8px 6px; font: 600 12.5px var(--h5-font); cursor: pointer;
+}
+.pl-btn-primary {
+  background: var(--h5-grad-btn); border: 0; color: #fff;
+  border-radius: 10px; padding: 8px 6px; font: 600 12.5px var(--h5-font);
+  box-shadow: var(--h5-sh-btn-sm); cursor: pointer;
+}
+.pl-more {
+  border: 0; background: none; color: var(--h5-blue);
+  font: 600 12px var(--h5-font); padding: 2px 0; cursor: pointer; text-align: center;
 }
 </style>
