@@ -94,7 +94,10 @@ async def run_suite():
             db.add_all([pA, pB, pSpare, pDone])
             await db.flush()
             pidA, pidB = pA.id, pB.id
-            db.add(models.SalesLedger(project_id=pidA, sales_uid=uid_mgr, customer="保密客户", amount=999999))
+            db.add(models.SalesLedger(
+                project_id=pidA, sales_uid=uid_mgr, customer="保密客户", amount=999999,
+                created_at=now - timedelta(days=15),
+            ))
 
             # pA: design done, produce in_progress(dispatched), electric in_progress, purchase open 4.2d
             db.add_all([
@@ -147,6 +150,10 @@ async def run_suite():
         b_sp = (await c.get("/api/pipeline/board?include_spare=true", headers=H_mgr)).json()
         chk(len(b_sp["items"]) == 3, f"勾选含备机后返回 3 台（实际 {len(b_sp['items'])}）")
         chk(b_mgr["items"][0]["code"] == "2026-131A" and b_mgr["items"][0]["level"] == "bad", "红灯 2026-131A 排第 1")
+        st_ord_A = b_mgr["items"][0]["stages"][0]
+        chk(st_ord_A["key"] == "order" and st_ord_A["days"] is not None and 14.5 <= st_ord_A["days"] <= 15.5,
+            f"#483 下单列按销售下单时间算总历时（实际 {st_ord_A['days']} 天）")
+        chk(bool(b_mgr["items"][0]["order_date"]), "返回销售下单日期 order_date")
         chk(b_mgr["items"][0]["blocker_stage"] == "purchase" and b_mgr["items"][0]["blocker_owner"] == "王芹", "主卡点识别为采购·王芹")
         chk(b_mgr["items"][1]["code"] == "2026-134" and b_mgr["items"][1]["level"] == "warn", "黄灯 2026-134 排第 2")
         # pB 的生产在设计未完未推图时应为 idle(等设计) 不背锅

@@ -141,7 +141,8 @@ onMounted(load)
               <div v-for="s in it.stages" :key="s.key" class="st-cell">
                 <div class="st-l">{{ s.label }}</div>
                 <div class="st-v" :class="`st-${s.state}`">
-                  <template v-if="s.state === 'done'">✓</template>
+                  <template v-if="s.key === 'order' && s.days != null">{{ s.days.toFixed(1) }}天</template>
+                  <template v-else-if="s.state === 'done'">✓</template>
                   <template v-else-if="s.days != null">{{ s.days.toFixed(1) }}天</template>
                   <template v-else>{{ s.owner }}</template>
                 </div>

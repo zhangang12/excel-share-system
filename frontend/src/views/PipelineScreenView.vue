@@ -123,8 +123,9 @@ onUnmounted(() => {
           <div v-for="s in it.stages" :key="s.key" class="tv-st" :class="`st-${s.state}`">
             <div class="tv-st-nm">{{ s.label }}</div>
             <div class="tv-st-bar"></div>
-            <div class="tv-st-who">
-              <template v-if="s.state === 'done'">✓</template>
+            <div class="tv-st-who" :class="{ 'is-order-days': s.key === 'order' && s.days != null }">
+              <template v-if="s.key === 'order' && s.days != null">{{ s.days.toFixed(1) }}天</template>
+              <template v-else-if="s.state === 'done'">✓</template>
               <template v-else-if="s.days != null">{{ s.days.toFixed(1) }}天</template>
               <template v-else>{{ s.owner }}</template>
             </div>
@@ -241,6 +242,7 @@ onUnmounted(() => {
 
 .st-done .tv-st-bar { background: rgba(16, 185, 129, .45); }
 .st-done .tv-st-who { color: #64748b; }
+.st-done .tv-st-who.is-order-days { color: #cbd5e1; }
 .st-ok .tv-st-bar { background: #10b981; }
 .st-ok .tv-st-nm { color: #34d399; }
 .st-warn .tv-st-bar { background: #f59e0b; }

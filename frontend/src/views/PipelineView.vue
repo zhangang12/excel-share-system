@@ -249,7 +249,7 @@ onUnmounted(() => {
       <!-- 深 Navy 表头 -->
       <div class="pl-thead pl-rowgrid">
         <div>项目编号 / 设备</div>
-        <div>7 站工况（各站停留天数）</div>
+        <div>7 站工况（下单=总历时 · 其余=各站停留天数）</div>
         <div class="text-right">主卡点</div>
       </div>
 
@@ -278,12 +278,15 @@ onUnmounted(() => {
               :key="s.key"
               class="pl-st"
               :class="`st-${s.state}`"
-              :title="`${s.label}：${s.owner}${s.days != null ? '（已停 ' + s.days.toFixed(1) + ' 天）' : ''}${s.overdue_due_date ? ' · 预计 ' + s.overdue_due_date + ' 已超期' : ''}`"
+              :title="s.key === 'order'
+                ? `销售下单：${s.owner}${it.order_date ? '（' + it.order_date + ' 下单' : '（'}${s.days != null ? '，总历时 ' + s.days.toFixed(1) + ' 天）' : '）'}`
+                : `${s.label}：${s.owner}${s.days != null ? '（已停 ' + s.days.toFixed(1) + ' 天）' : ''}${s.overdue_due_date ? ' · 预计 ' + s.overdue_due_date + ' 已超期' : ''}`"
             >
               <div class="pl-st-nm">{{ s.label }}</div>
               <div class="pl-st-bar"></div>
-              <div class="pl-st-who">
-                <template v-if="s.state === 'done'">✓</template>
+              <div class="pl-st-who" :class="{ 'is-order-days': s.key === 'order' && s.days != null }">
+                <template v-if="s.key === 'order' && s.days != null">{{ s.days.toFixed(1) }}天</template>
+                <template v-else-if="s.state === 'done'">✓</template>
                 <template v-else-if="s.days != null">{{ s.days.toFixed(1) }}天</template>
                 <template v-else>{{ s.owner }}</template>
               </div>
@@ -556,6 +559,7 @@ onUnmounted(() => {
 
 .st-done .pl-st-bar { background: #a7f3d0; }
 .st-done .pl-st-who { color: #9ca3af; }
+.st-done .pl-st-who.is-order-days { color: #4b5563; font-weight: 500; }
 .st-ok .pl-st-bar { background: #10b981; }
 .st-ok .pl-st-nm { color: #047857; }
 .st-warn .pl-st-bar { background: #f59e0b; }

@@ -118,6 +118,7 @@ class PipelineItemOut(BaseModel):
     project_id: int
     code: str
     name: str
+    order_date: Optional[str] = None      # 🆕 #483 销售下单日期 YYYY-MM-DD
     deliver_date: Optional[str] = None
     level: str                            # bad / warn / ok
     worst_idx: int
@@ -441,11 +442,15 @@ async def build_pipeline_board(
         deliver_raw = extra.get("__o__交货日期")
         deliver_str = str(deliver_raw).strip()[:10] if deliver_raw else None
 
-        # ---------- 1. 下单 ----------
+        # ---------- 1. 下单（#483 以销售下单时间起算整机总历时） ----------
         sales_name = (uid_name.get(led.sales_uid) if led and led.sales_uid else None) or "销售"
+        order_dt = (led.created_at if led and led.created_at else None) or p.created_at
+        order_days = _stay_days(order_dt, now_utc)
+        order_date_str = _ensure_utc(order_dt).astimezone(_CN_TZ).strftime("%Y-%m-%d") if order_dt else None
         s_order = StageOut(
             key="order", label="下单", state="done", owner=sales_name,
             owner_ids=[led.sales_uid] if (led and led.sales_uid) else [],
+            days=order_days,
             note=notes_map.get((p.id, "order")),
         )
 
@@ -694,6 +699,7 @@ async def build_pipeline_board(
             project_id=p.id,
             code=p.code,
             name=p.name,
+            order_date=order_date_str,
             deliver_date=deliver_str,
             level=item_level,
             worst_idx=worst_idx,

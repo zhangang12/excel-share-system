@@ -29,6 +29,7 @@ export interface PipelineItem {
   project_id: number
   code: string
   name: string
+  order_date?: string | null
   deliver_date?: string | null
   level: 'bad' | 'warn' | 'ok'
   worst_idx: number
