@@ -87,8 +87,15 @@ async def run_suite():
             db.add(sup)
             await db.flush()
 
-            pA = models.Project(code="2026-131A", name="100L双行星混合机", status="进行中", extra={"__o__交货日期": "2026-12-30"})
-            pB = models.Project(code="2026-134", name="200kg配液系统", status="进行中", extra={"__o__交货日期": "2027-01-08"})
+            cn_today = (now + timedelta(hours=8)).date()
+            pA = models.Project(
+                code="2026-131A", name="100L双行星混合机", status="进行中",
+                extra={"__o__交货日期": (cn_today + timedelta(days=10)).isoformat()},
+            )
+            pB = models.Project(
+                code="2026-134", name="200kg配液系统", status="进行中",
+                extra={"__o__交货日期": (cn_today + timedelta(days=20)).isoformat()},
+            )
             pSpare = models.Project(code="2026-备01", name="5L备机", status="进行中", extra={"__spare__": True})
             pDone = models.Project(code="2026-001", name="已完工设备", status="已完成")
             db.add_all([pA, pB, pSpare, pDone])
@@ -129,8 +136,8 @@ async def run_suite():
             ))
             db.add(models.PurchaseItem(
                 supplier_id=sup.id, project_code="2026-131A", item_name="行星减速机",
-                buyer_id=uid_buy, delivery_date=(now - timedelta(days=11)).strftime("%Y-%m-%d"),
-                created_at=now - timedelta(days=11, hours=5),
+                buyer_id=uid_buy, delivery_date=(cn_today - timedelta(days=10)).isoformat(),
+                created_at=now - timedelta(days=10, hours=5),
             ))
 
             # pB: design assigned 1.5 days ago (design_wait yellow=1.0, red=2.0 -> warn)
@@ -224,6 +231,155 @@ async def run_suite():
             s2 = await scan_pipeline_alerts(db, force=True)
             chk(s1["notified"] >= 2, f"每日汇总推送生效（首次推 {s1['notified']} 条）")
             chk(s2["notified"] == 0, f"当日重复扫描幂等去重（二次推 {s2['notified']} 条）")
+
+        # 9) 🆕 单台机器板块细分进度 /breakdown：
+        #    给 pA 补齐标准件(1到货+1在途+1未下单)、不锈钢(2全到)、钣金装配(2完成+1工艺中+1未开)、
+        #    设计图纸(CAD激光已推、外购附图已传待推)、电工清单+主板、质检+发货单(带敏感收货人)
+        async with SessionLocal() as db:
+            sup_id = (await db.execute(select(models.Supplier.id).limit(1))).scalar_one()
+            doA = (await db.execute(
+                select(models.DeptOrder).where(
+                    models.DeptOrder.project_id == pidA, models.DeptOrder.dept == "design"
+                )
+            )).scalar_one()
+            prodA = (await db.execute(
+                select(models.DeptOrder).where(
+                    models.DeptOrder.project_id == pidA, models.DeptOrder.dept == "produce"
+                )
+            )).scalar_one()
+            eoA = (await db.execute(
+                select(models.DeptOrder).where(
+                    models.DeptOrder.project_id == pidA, models.DeptOrder.dept == "electric"
+                )
+            )).scalar_one()
+            eoA.mainboard_done_flag = True
+            eoA.done_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+
+            # 钣金组任务（进行中）
+            db.add(models.ProduceGroupTask(
+                order_id=prodA.id, project_id=pidA, group="sheetmetal", status="dispatched",
+                worker_id=uid_pm, due_date=(now + timedelta(days=5)).strftime("%Y-%m-%d"),
+                created_at=now - timedelta(days=2),
+            ))
+
+            # 数据表：标准件清单、不锈钢原料下料单、钣金装配
+            ds_std = models.Datasheet(project_id=pidA, name="标准件清单", imported_at=now - timedelta(days=6))
+            ds_mat = models.Datasheet(project_id=pidA, name="不锈钢原料下料单", imported_at=now - timedelta(days=6))
+            ds_sm = models.Datasheet(project_id=pidA, name="钣金装配", imported_at=now - timedelta(days=6))
+            db.add_all([ds_std, ds_mat, ds_sm])
+            await db.flush()
+
+            f_std_nm = models.Field(datasheet_id=ds_std.id, name="项目", type="text")
+            f_std_prog = models.Field(datasheet_id=ds_std.id, name="进度", type="text")
+            f_mat_nm = models.Field(datasheet_id=ds_mat.id, name="材料类别", type="text")
+            f_mat_arr = models.Field(datasheet_id=ds_mat.id, name="到料日期", type="date")
+            f_sm_nm = models.Field(datasheet_id=ds_sm.id, name="名称", type="text")
+            f_sm_p1 = models.Field(datasheet_id=ds_sm.id, name="工艺1发出日期", type="date")
+            f_sm_prog = models.Field(datasheet_id=ds_sm.id, name="进度", type="text")
+            db.add_all([f_std_nm, f_std_prog, f_mat_nm, f_mat_arr, f_sm_nm, f_sm_p1, f_sm_prog])
+            await db.flush()
+
+            r_std1 = models.Record(datasheet_id=ds_std.id, values={str(f_std_nm.id): "保密轴承A"})
+            r_std2 = models.Record(datasheet_id=ds_std.id, values={str(f_std_nm.id): "保密密封件B"})
+            r_std3 = models.Record(datasheet_id=ds_std.id, values={str(f_std_nm.id): "保密螺母C"})
+            r_mat1 = models.Record(datasheet_id=ds_mat.id, values={str(f_mat_nm.id): "304板", str(f_mat_arr.id): "2026-12-20"})
+            r_mat2 = models.Record(datasheet_id=ds_mat.id, values={str(f_mat_nm.id): "316管", str(f_mat_arr.id): "2026-12-21"})
+            r_sm1 = models.Record(datasheet_id=ds_sm.id, values={str(f_sm_nm.id): "机架", str(f_sm_prog.id): "完成"})
+            r_sm2 = models.Record(datasheet_id=ds_sm.id, values={str(f_sm_nm.id): "桶体", str(f_sm_prog.id): "完成"})
+            r_sm3 = models.Record(datasheet_id=ds_sm.id, values={str(f_sm_nm.id): "上盖", str(f_sm_p1.id): "2026-12-22"})
+            r_sm4 = models.Record(datasheet_id=ds_sm.id, values={str(f_sm_nm.id): "支架"})
+            db.add_all([r_std1, r_std2, r_std3, r_mat1, r_mat2, r_sm1, r_sm2, r_sm3, r_sm4])
+            await db.flush()
+
+            # 标准件清单关联采购明细：r_std1 已到货，r_std2 已下单在途且超期，r_std3 未下单
+            db.add_all([
+                models.PurchaseItem(
+                    supplier_id=sup_id, project_code="2026-131A", item_name="保密轴承A",
+                    source_sheet_id=ds_std.id, source_record_id=r_std1.id,
+                    buyer_id=uid_buy, delivery_date="2026-12-15", arrival_date="2026-12-19",
+                    unit_price=8888, received_amount=8888,
+                ),
+                models.PurchaseItem(
+                    supplier_id=sup_id, project_code="2026-131A", item_name="保密密封件B",
+                    source_sheet_id=ds_std.id, source_record_id=r_std2.id,
+                    buyer_id=uid_buy, delivery_date="2026-12-15",
+                    expected_arrival=(now - timedelta(days=2)).strftime("%Y-%m-%d"),
+                    unit_price=6666,
+                ),
+            ])
+
+            # 设计图纸：CAD激光图纸已推，外购附图已传未推
+            db.add_all([
+                models.Attachment(
+                    biz_type="order_start_output", biz_id=doA.id, kind="sheetpkg",
+                    project_id=pidA, name="保密CAD图纸.dwg", path="x/1.dwg", pushed=True,
+                ),
+                models.Attachment(
+                    biz_type="order_start_output", biz_id=doA.id, kind="outsource_img",
+                    project_id=pidA, name="保密外购附图.pdf", path="x/2.pdf", pushed=False,
+                ),
+                models.Attachment(
+                    biz_type="order_start_output", biz_id=eoA.id, kind="plist",
+                    project_id=pidA, name="电器清单.xlsx", path="x/3.xlsx", pushed=True,
+                ),
+            ])
+
+            # 发货单含敏感收货人信息（必须脱敏）
+            db.add(models.Shipment(
+                project_id=pidA, status="pending", packlist_status="requested",
+                receiver_name="机密收货人张三", receiver_phone="13800138000",
+                receiver_addr="机密工业园区88号",
+            ))
+            await db.commit()
+
+        r_bd = await c.get(f"/api/pipeline/{pidA}/breakdown", headers=H_mgr)
+        chk(r_bd.status_code == 200, f"GET /breakdown 返回 200（实际 {r_bd.status_code}）")
+        bd = r_bd.json()
+        bd_raw = r_bd.text
+        sec_map = {s["key"]: s for s in bd["sections"]}
+        chk(list(sec_map.keys()) == ["design", "purchase", "produce", "electric", "quality", "ship"],
+            "细分接口返回全部 6 个执行板块")
+
+        # 采购细分断言：标准件 1到/1在途/1未下(bad因超期)，不锈钢 2/2 齐套，其他采购 1在途(之前建的减速机散单)
+        po_items_m = {x["key"]: x for x in sec_map["purchase"]["items"]}
+        chk(po_items_m["standard"]["done"] == 1 and po_items_m["standard"]["in_progress"] == 1
+            and po_items_m["standard"]["total"] == 3 and po_items_m["standard"]["state"] == "bad",
+            f"标准件三态计数+超期红灯准确（实际 {po_items_m['standard']}）")
+        chk(po_items_m["material"]["done"] == 2 and po_items_m["material"]["total"] == 2
+            and po_items_m["material"]["state"] == "done" and po_items_m["material"]["pct"] == 100,
+            "不锈钢原料 2/2 识别为已齐套 100%")
+        chk("loose" in po_items_m and po_items_m["loose"]["total"] == 1 and po_items_m["loose"]["in_progress"] == 1,
+            "未挂来源清单的采购明细自动归入其他采购兜底")
+
+        # 生产细分断言：钣金组读钣金装配表 2/4(50% + 25% 工艺中)，封板组按需，装配组带备料提示
+        pr_items_m = {x["key"]: x for x in sec_map["produce"]["items"]}
+        chk(pr_items_m["sheetmetal"]["done"] == 2 and pr_items_m["sheetmetal"]["in_progress"] == 1
+            and pr_items_m["sheetmetal"]["total"] == 4 and pr_items_m["sheetmetal"]["pct"] == 50,
+            f"钣金组正确读取钣金装配表进度 2/4（实际 {pr_items_m['sheetmetal']}）")
+        chk(pr_items_m["sealing"]["state"] == "na", "未派发封板组标为按需(na)")
+        chk("标准件 1/3" in (pr_items_m["assembly"]["meta"] or ""), "装配组自动带出标准件备料齐套提示")
+
+        # 设计细分断言：BOM 3/5，CAD激光已推，外购附图待推(warn)
+        de_items_m = {x["key"]: x for x in sec_map["design"]["items"]}
+        chk(de_items_m["bom_sheets"]["done"] == 3 and de_items_m["bom_sheets"]["total"] == 5, "设计 BOM 导入 3/5 准确")
+        chk(de_items_m["sheetpkg"]["state"] == "done", "CAD激光图纸已推识别为 done")
+        chk(de_items_m["outsource_img"]["state"] == "warn" and "待推" in de_items_m["outsource_img"]["summary"],
+            "外购附图已传未推识别为 warn 提醒")
+
+        # 电工/发货断言
+        el_items_m = {x["key"]: x for x in sec_map["electric"]["items"]}
+        chk(el_items_m["plist"]["state"] == "done" and el_items_m["mainboard"]["state"] == "done"
+            and el_items_m["wiring"]["state"] == "ok", "电工三步流细分状态准确")
+        sh_items_m = {x["key"]: x for x in sec_map["ship"]["items"]}
+        chk(sh_items_m["packlist"]["in_progress"] == 1 and sh_items_m["receiver"]["state"] == "done",
+            "发货仓库备货与收货信息状态准确")
+
+        # 脱敏红线断言：任何敏感信息都不能出现在 breakdown JSON 里
+        for secret in ("保密客户", "999999", "8888", "6666", "测试减速机厂", "保密轴承A", "保密CAD图纸", "机密收货人张三", "13800138000", "机密工业园区"):
+            chk(secret not in bd_raw, f"脱敏校验：breakdown 不泄露「{secret}」")
+
+        r_404 = await c.get("/api/pipeline/999999/breakdown", headers=H_mgr)
+        chk(r_404.status_code == 404, "不存在的项目返回 404")
 
     shutil.rmtree(tmp, ignore_errors=True)
     if FAIL:

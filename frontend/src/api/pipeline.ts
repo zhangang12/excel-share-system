@@ -75,6 +75,41 @@ export interface PipelineBoard {
   updated_at: string
 }
 
+export interface PipelineBreakdownItem {
+  key: string
+  label: string
+  owner?: string | null
+  state: 'done' | 'ok' | 'warn' | 'bad' | 'idle' | 'na'
+  total: number
+  done: number
+  in_progress: number
+  pct: number
+  in_progress_pct: number
+  summary: string
+  meta?: string | null
+  days?: number | null
+  due_date?: string | null
+}
+
+export interface PipelineBreakdownSection {
+  key: 'design' | 'purchase' | 'produce' | 'electric' | 'quality' | 'ship'
+  label: string
+  state: 'done' | 'ok' | 'warn' | 'bad' | 'idle'
+  owner?: string | null
+  summary: string
+  pct: number
+  in_progress_pct: number
+  items: PipelineBreakdownItem[]
+}
+
+export interface PipelineBreakdown {
+  project_id: number
+  code: string
+  name: string
+  updated_at: string
+  sections: PipelineBreakdownSection[]
+}
+
 export const STAGE_OPTIONS = [
   { key: 'order', label: '下单' },
   { key: 'design', label: '设计' },
@@ -88,6 +123,9 @@ export const STAGE_OPTIONS = [
 export const pipelineApi = {
   getBoard(params?: { scope?: 'all' | 'mine'; dept?: string; level?: string; include_spare?: boolean }): Promise<PipelineBoard> {
     return http.get<PipelineBoard>('/pipeline/board', { params }).then(r => r.data)
+  },
+  getBreakdown(projectId: number): Promise<PipelineBreakdown> {
+    return http.get<PipelineBreakdown>(`/pipeline/${projectId}/breakdown`).then(r => r.data)
   },
   saveNote(
     projectId: number,

@@ -20,8 +20,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import models, schemas
 from ..data_migration import _is_spare
 from ..database import get_db
+from ..dept_config import BUYER_SHEET_MAP, DEPTS
 from ..deps import get_current_user
 from ..notify import push_message
+from ..production_quality import current_quality_reports
 from ..utils import write_audit
 from .logistics_router import _gate
 
@@ -183,6 +185,67 @@ class ThresholdItemIn(BaseModel):
 
 class ThresholdConfigIn(BaseModel):
     thresholds: dict[str, ThresholdItemIn]
+
+
+class BreakdownItemOut(BaseModel):
+    key: str
+    label: str
+    owner: Optional[str] = None
+    state: str                            # done / ok / warn / bad / idle / na
+    total: int = 0
+    done: int = 0
+    in_progress: int = 0
+    pct: int = 0
+    in_progress_pct: int = 0
+    summary: str = ""
+    meta: Optional[str] = None
+    days: Optional[float] = None
+    due_date: Optional[str] = None
+
+
+class BreakdownSectionOut(BaseModel):
+    key: str                              # design / purchase / produce / electric / quality / ship
+    label: str
+    state: str                            # done / ok / warn / bad / idle
+    owner: Optional[str] = None
+    summary: str = ""
+    pct: int = 0
+    in_progress_pct: int = 0
+    items: list[BreakdownItemOut] = []
+
+
+class PipelineBreakdownOut(BaseModel):
+    project_id: int
+    code: str
+    name: str
+    updated_at: str
+    sections: list[BreakdownSectionOut]
+
+
+# 采购 5 张标准清单域定义：(key, 物理表名, 短名, 主名称列)
+_PURCHASE_SHEET_DEFS: tuple[tuple[str, str, str, str], ...] = (
+    ("standard",  "标准件清单",       "标准件",     "项目"),
+    ("material",  "不锈钢原料下料单", "不锈钢原料", "材料类别"),
+    ("laser",     "激光件清单",       "激光件",     "名称"),
+    ("outsource", "外协加工",         "外协加工",   "名称"),
+    ("elec_po",   "电工采购单",       "电工采购",   "项目"),
+)
+_PURCHASE_ORDER_COLS = ("订购日期", "下单日期", "发出日期")
+_PURCHASE_ARRIVAL_COLS = ("到货日期", "到料日期")
+_DESIGN_BOM_SHEETS: tuple[tuple[str, str], ...] = (
+    ("钣金装配", "钣金"),
+    ("标准件清单", "标准件"),
+    ("不锈钢原料下料单", "不锈钢"),
+    ("激光件清单", "激光件"),
+    ("外协加工", "外协"),
+)
+_DESIGN_DRAWING_TARGETS: dict[str, tuple[str, bool]] = {
+    "sheetpkg":     ("→ 采购", False),
+    "outsource_img": ("→ 采购", False),
+    "coldwork_pkg": ("→ 钣金组", False),
+    "fitter_pkg":   ("→ 装配组", False),
+    "sealing_pkg":  ("→ 封板组", True),
+}
 
 
 # ==================== 工具函数 ====================
@@ -982,3 +1045,891 @@ async def update_pipeline_config(
         target_type="app_setting", target_id=None, detail=val_s[:120],
     )
     return schemas.Msg(message="阈值已保存，看板实时生效")
+
+
+# ==================== 🆕 单台机器板块细分进度（按需懒加载） ====================
+def _cell_str(values: Optional[dict], name2id: dict[str, str], col: str) -> str:
+    fid = name2id.get(col)
+    if not fid or not values:
+        return ""
+    v = values.get(fid)
+    if v is None:
+        return ""
+    if isinstance(v, list):
+        return "、".join(str(x).strip() for x in v if str(x).strip())
+    return str(v).strip()
+
+
+def _first_cell(values: Optional[dict], name2id: dict[str, str], cols: tuple[str, ...]) -> str:
+    for c in cols:
+        s = _cell_str(values, name2id, c)
+        if s:
+            return s
+    return ""
+
+
+def _calc_pcts(done: int, in_progress: int, total: int) -> tuple[int, int]:
+    if total <= 0:
+        return 0, 0
+    pct = min(100, max(0, round(done / total * 100)))
+    in_pct = min(100 - pct, max(0, round(in_progress / total * 100)))
+    if in_progress > 0 and in_pct == 0 and pct < 100:
+        in_pct = 1
+    return pct, in_pct
+
+
+async def build_pipeline_breakdown(
+    db: AsyncSession,
+    project_id: int,
+) -> PipelineBreakdownOut:
+    """单台机器各板块细分齐套进度（点开行时按需加载，绝不返回价格/客户/零件明细）。"""
+    p = (await db.execute(
+        select(models.Project).where(models.Project.id == project_id, models.Project.is_deleted == False)  # noqa: E712
+    )).scalar_one_or_none()
+    if not p:
+        raise HTTPException(404, "项目不存在")
+
+    now_utc = datetime.now(timezone.utc)
+    today_cn = now_utc.astimezone(_CN_TZ).date()
+    thresholds = await load_thresholds(db)
+
+    users = (await db.execute(
+        select(models.User).where(models.User.is_active == True)  # noqa: E712
+    )).scalars().all()
+    uid_name: dict[int, str] = {}
+    role_uids: dict[str, list[int]] = {}
+    uname_to_full: dict[str, str] = {}
+    for u in users:
+        fn = _uname(u)
+        uid_name[u.id] = fn
+        uname_to_full[(u.username or "").lower()] = fn
+        for rc in u.role_codes:
+            role_uids.setdefault(rc, []).append(u.id)
+
+    # 按 BUYER_SHEET_MAP 推导各采购域默认负责人（后配置优先，适配方步森→李昌奇交接）
+    domain_default_owner: dict[str, str] = {}
+    for uname_key, domains in BUYER_SHEET_MAP.items():
+        full = uname_to_full.get(uname_key.lower())
+        if full:
+            for dom in domains:
+                domain_default_owner[dom] = full
+
+    extra = p.extra or {}
+    deliver_raw = extra.get("__o__交货日期")
+    deliver_str = str(deliver_raw).strip()[:10] if deliver_raw else None
+
+    orders = (await db.execute(
+        select(models.DeptOrder)
+        .where(models.DeptOrder.project_id == p.id, models.DeptOrder.status != "voided")
+        .order_by(models.DeptOrder.id.asc())
+    )).scalars().all()
+    order_by_dept = {o.dept: o for o in orders}
+    do = order_by_dept.get("design")
+    pro = order_by_dept.get("produce")
+    eo = order_by_dept.get("electric")
+
+    grps = (await db.execute(
+        select(models.ProduceGroupTask).where(models.ProduceGroupTask.project_id == p.id)
+    )).scalars().all()
+    grp_by_key = {g.group: g for g in grps}
+    asm = grp_by_key.get("assembly")
+
+    sh = (await db.execute(
+        select(models.Shipment).where(models.Shipment.project_id == p.id)
+    )).scalar_one_or_none()
+
+    # 一次性加载 6 张关键数据表（5 采购清单 + 钣金装配）及其字段/记录
+    target_names = [d[1] for d in _PURCHASE_SHEET_DEFS] + ["钣金装配"]
+    sheets = (await db.execute(
+        select(models.Datasheet).where(
+            models.Datasheet.project_id == p.id,
+            models.Datasheet.name.in_(target_names),
+        )
+    )).scalars().all()
+    sheet_by_name = {ds.name: ds for ds in sheets}
+    sheet_ids = [ds.id for ds in sheets]
+    purchase_sheet_ids = {
+        sheet_by_name[d[1]].id for d in _PURCHASE_SHEET_DEFS if d[1] in sheet_by_name
+    }
+
+    fields_by_sid: dict[int, dict[str, str]] = {}
+    recs_by_sid: dict[int, list[models.Record]] = {}
+    if sheet_ids:
+        for f in (await db.execute(
+            select(models.Field).where(models.Field.datasheet_id.in_(sheet_ids))
+        )).scalars().all():
+            fields_by_sid.setdefault(f.datasheet_id, {})[(f.name or "").strip()] = str(f.id)
+        for rec in (await db.execute(
+            select(models.Record)
+            .where(models.Record.datasheet_id.in_(sheet_ids))
+            .order_by(models.Record.sort_order, models.Record.id)
+        )).scalars().all():
+            recs_by_sid.setdefault(rec.datasheet_id, []).append(rec)
+
+    # 一次性加载本项目相关采购明细（按项目编号 或 来源清单命中）
+    po_conds = []
+    if p.code:
+        po_conds.append(models.PurchaseItem.project_code == p.code)
+    if purchase_sheet_ids:
+        po_conds.append(models.PurchaseItem.source_sheet_id.in_(list(purchase_sheet_ids)))
+    po_items: list[models.PurchaseItem] = []
+    if po_conds:
+        from sqlalchemy import or_
+        po_items = list((await db.execute(
+            select(models.PurchaseItem).where(or_(*po_conds))
+        )).scalars().all())
+
+    # 加载设计与电工附件 + 质检验收单
+    order_ids = [o.id for o in orders]
+    order_atts: list[models.Attachment] = []
+    if order_ids:
+        order_atts = list((await db.execute(
+            select(models.Attachment).where(
+                models.Attachment.biz_type.in_(("order_start_output", "order_output")),
+                models.Attachment.biz_id.in_(order_ids),
+            )
+        )).scalars().all())
+
+    qr_count = 0
+    if asm:
+        qr_count = len((await db.execute(
+            select(models.Attachment.id).where(*current_quality_reports(asm.id))
+        )).all())
+
+    design_done = bool(do and do.status == "done")
+    pushed_design_atts = [
+        a for a in order_atts
+        if do and a.biz_id == do.id and a.biz_type == "order_start_output" and a.pushed
+    ]
+    first_draw_push_dt = min(
+        (_ensure_utc(a.pushed_at or a.created_at) for a in pushed_design_atts if (a.pushed_at or a.created_at)),
+        default=None,
+    )
+
+    # ==================== 1. 采购细分 ====================
+    pi_by_sheet_rec: dict[tuple[int, int], list[models.PurchaseItem]] = {}
+    pi_sheet_unlinked: dict[int, list[models.PurchaseItem]] = {}
+    loose_pos: list[models.PurchaseItem] = []
+
+    for pi in po_items:
+        if pi.source_sheet_id and pi.source_sheet_id in purchase_sheet_ids:
+            if pi.source_record_id:
+                pi_by_sheet_rec.setdefault((pi.source_sheet_id, pi.source_record_id), []).append(pi)
+            else:
+                pi_sheet_unlinked.setdefault(pi.source_sheet_id, []).append(pi)
+        else:
+            loose_pos.append(pi)
+
+    elec_has_plist = bool(eo and any(
+        a.biz_id == eo.id and a.biz_type == "order_start_output" and a.kind == "plist"
+        for a in order_atts
+    ))
+
+    purchase_items_out: list[BreakdownItemOut] = []
+    purchase_cat_stats: dict[str, tuple[int, int, int]] = {}  # key -> (done, in_progress, total)
+    valid_rec_ids_by_sid: dict[int, set[int]] = {}
+
+    for key, sheet_name, short_label, primary_col in _PURCHASE_SHEET_DEFS:
+        ds = sheet_by_name.get(sheet_name)
+        name2id = fields_by_sid.get(ds.id, {}) if ds else {}
+        recs = recs_by_sid.get(ds.id, []) if ds else []
+
+        done_cnt = 0
+        inprog_cnt = 0
+        pending_cnt = 0
+        overdue_cnt = 0
+        earliest_exp: Optional[date] = None
+        earliest_dt: Optional[datetime] = None
+        buyer_ids: list[int] = []
+        sheet_owner_hint = ""
+        valid_ids: set[int] = set()
+
+        for rec in recs:
+            v = rec.values or {}
+            has_name = bool(
+                _cell_str(v, name2id, primary_col)
+                or _first_cell(v, name2id, ("图纸名称", "规格型号", "名称", "项目", "材料类别"))
+            )
+            if not has_name:
+                continue
+            valid_ids.add(rec.id)
+            if not sheet_owner_hint:
+                sheet_owner_hint = _cell_str(v, name2id, "采购负责人")
+
+            pis = pi_by_sheet_rec.get((ds.id, rec.id), []) if ds else []
+            for pi in pis:
+                if pi.buyer_id and pi.buyer_id not in buyer_ids:
+                    buyer_ids.append(pi.buyer_id)
+
+            prog = _cell_str(v, name2id, "进度")
+            arr_val = _first_cell(v, name2id, _PURCHASE_ARRIVAL_COLS)
+            ord_val = _first_cell(v, name2id, _PURCHASE_ORDER_COLS)
+            exp_val = _cell_str(v, name2id, "预计到货")
+
+            if pis:
+                is_done = all(bool((pi.arrival_date or "").strip()) for pi in pis)
+            else:
+                is_done = prog in ("完成", "已完成", "已到货", "已齐") or bool(arr_val)
+            if is_done:
+                done_cnt += 1
+                continue
+
+            is_inprog = bool(pis) or bool(ord_val)
+            if is_inprog:
+                inprog_cnt += 1
+                row_exp: Optional[date] = None
+                for pi in pis:
+                    if not (pi.arrival_date or "").strip():
+                        e_d = _parse_date(pi.expected_arrival)
+                        if e_d and (row_exp is None or e_d < row_exp):
+                            row_exp = e_d
+                        dt = _parse_ymd_utc(pi.delivery_date) or _ensure_utc(pi.created_at)
+                        if dt and (earliest_dt is None or dt < earliest_dt):
+                            earliest_dt = dt
+                if row_exp is None and exp_val:
+                    row_exp = _parse_date(exp_val)
+                if not pis and ord_val:
+                    dt = _parse_ymd_utc(ord_val) or _ensure_utc(rec.created_at)
+                    if dt and (earliest_dt is None or dt < earliest_dt):
+                        earliest_dt = dt
+                if row_exp:
+                    if earliest_exp is None or row_exp < earliest_exp:
+                        earliest_exp = row_exp
+                    if today_cn > row_exp:
+                        overdue_cnt += 1
+            else:
+                pending_cnt += 1
+                dt = _ensure_utc(rec.created_at)
+                if dt and (earliest_dt is None or dt < earliest_dt):
+                    earliest_dt = dt
+
+        if ds:
+            valid_rec_ids_by_sid[ds.id] = valid_ids
+            # 并入挂在该清单但未命中具体行 ID 的采购明细（防漏算）
+            extra_pis = list(pi_sheet_unlinked.get(ds.id, []))
+            for (sid, rid), pis in pi_by_sheet_rec.items():
+                if sid == ds.id and rid not in valid_ids:
+                    extra_pis.extend(pis)
+            for pi in extra_pis:
+                if pi.buyer_id and pi.buyer_id not in buyer_ids:
+                    buyer_ids.append(pi.buyer_id)
+                if (pi.arrival_date or "").strip():
+                    done_cnt += 1
+                else:
+                    inprog_cnt += 1
+                    e_d = _parse_date(pi.expected_arrival)
+                    if e_d:
+                        if earliest_exp is None or e_d < earliest_exp:
+                            earliest_exp = e_d
+                        if today_cn > e_d:
+                            overdue_cnt += 1
+                    dt = _parse_ymd_utc(pi.delivery_date) or _ensure_utc(pi.created_at)
+                    if dt and (earliest_dt is None or dt < earliest_dt):
+                        earliest_dt = dt
+
+        total_cnt = done_cnt + inprog_cnt + pending_cnt
+        purchase_cat_stats[key] = (done_cnt, inprog_cnt, total_cnt)
+
+        owner_name = (
+            next((uid_name[b] for b in buyer_ids if b in uid_name), None)
+            or sheet_owner_hint
+            or domain_default_owner.get(key)
+            or "采购部"
+        )
+
+        if total_cnt == 0:
+            if ds and ds.done_flag:
+                purchase_items_out.append(BreakdownItemOut(
+                    key=key, label=short_label, owner=owner_name, state="done",
+                    total=0, done=0, pct=100, summary="已确认无需采购",
+                ))
+            else:
+                if key == "elec_po":
+                    hint = "待电工传清单" if (eo and not elec_has_plist) else "无电工明细"
+                elif not design_done:
+                    hint = "待设计导表"
+                else:
+                    hint = "空表 / 无需求"
+                purchase_items_out.append(BreakdownItemOut(
+                    key=key, label=short_label, owner=owner_name, state="na",
+                    total=0, done=0, pct=0, summary=hint,
+                ))
+        elif done_cnt == total_cnt:
+            purchase_items_out.append(BreakdownItemOut(
+                key=key, label=short_label, owner=owner_name, state="done",
+                total=total_cnt, done=done_cnt, in_progress=0,
+                pct=100, in_progress_pct=0,
+                summary=f"齐套 {done_cnt}/{total_cnt}",
+            ))
+        else:
+            pct, in_pct = _calc_pcts(done_cnt, inprog_cnt, total_cnt)
+            stay = _stay_days(earliest_dt, now_utc) if earliest_dt else 0.0
+            st_state, _ = _eval_state(
+                stay, thresholds["purchase"],
+                earliest_exp.isoformat() if earliest_exp else None,
+                today_cn, deliver_str,
+            )
+            if overdue_cnt > 0:
+                st_state = "bad"
+            if inprog_cnt > 0:
+                summary = f"已到 {done_cnt} · 在途 {inprog_cnt} · 共 {total_cnt}"
+            else:
+                summary = f"已到 {done_cnt} · 未下 {pending_cnt} · 共 {total_cnt}"
+            meta_parts: list[str] = []
+            if pending_cnt > 0 and inprog_cnt > 0:
+                meta_parts.append(f"未下单 {pending_cnt} 项")
+            if overdue_cnt > 0:
+                meta_parts.append(f"{overdue_cnt} 项超预计到货")
+            elif earliest_exp:
+                meta_parts.append(f"预计 {earliest_exp.isoformat()[5:]}")
+            elif pending_cnt == total_cnt and stay >= 0.5:
+                meta_parts.append(f"导表 {stay:.1f} 天未下单")
+            purchase_items_out.append(BreakdownItemOut(
+                key=key, label=short_label, owner=owner_name, state=st_state,
+                total=total_cnt, done=done_cnt, in_progress=inprog_cnt,
+                pct=pct, in_progress_pct=in_pct,
+                summary=summary,
+                meta=" · ".join(meta_parts) if meta_parts else None,
+                days=stay if earliest_dt else None,
+                due_date=earliest_exp.isoformat() if earliest_exp else None,
+            ))
+
+    # 直录散单兜底（未关联 5 张来源清单的 PurchaseItem）
+    if loose_pos:
+        l_done = sum(1 for x in loose_pos if (x.arrival_date or "").strip())
+        l_open = [x for x in loose_pos if not (x.arrival_date or "").strip()]
+        l_inprog = len(l_open)
+        l_tot = len(loose_pos)
+        l_buyers = [x.buyer_id for x in loose_pos if x.buyer_id]
+        l_owner = next((uid_name[b] for b in l_buyers if b in uid_name), "采购部")
+        if l_inprog == 0:
+            purchase_items_out.append(BreakdownItemOut(
+                key="loose", label="其他采购", owner=l_owner, state="done",
+                total=l_tot, done=l_done, pct=100, summary=f"齐套 {l_done}/{l_tot}",
+            ))
+        else:
+            pct, in_pct = _calc_pcts(l_done, l_inprog, l_tot)
+            l_exps = [_parse_date(x.expected_arrival) for x in l_open if _parse_date(x.expected_arrival)]
+            l_exp = min(l_exps) if l_exps else None
+            l_ov = sum(1 for d in l_exps if today_cn > d)
+            l_dts = [_parse_ymd_utc(x.delivery_date) or _ensure_utc(x.created_at) for x in l_open]
+            l_dts = [d for d in l_dts if d]
+            l_dt = min(l_dts) if l_dts else None
+            stay = _stay_days(l_dt, now_utc) if l_dt else 0.0
+            st_state, _ = _eval_state(
+                stay, thresholds["purchase"], l_exp.isoformat() if l_exp else None, today_cn, deliver_str
+            )
+            if l_ov > 0:
+                st_state = "bad"
+            purchase_items_out.append(BreakdownItemOut(
+                key="loose", label="其他采购", owner=l_owner, state=st_state,
+                total=l_tot, done=l_done, in_progress=l_inprog,
+                pct=pct, in_progress_pct=in_pct,
+                summary=f"已到 {l_done} · 在途 {l_inprog} · 共 {l_tot}",
+                meta=(f"{l_ov} 项超预计到货" if l_ov else (f"预计 {l_exp.isoformat()[5:]}" if l_exp else None)),
+                days=stay if l_dt else None,
+                due_date=l_exp.isoformat() if l_exp else None,
+            ))
+
+    po_non_empty = [x for x in purchase_items_out if x.total > 0]
+    po_tot_all = sum(x.total for x in po_non_empty)
+    po_done_all = sum(x.done for x in po_non_empty)
+    po_inprog_all = sum(x.in_progress for x in po_non_empty)
+    po_ready_cats = sum(1 for x in po_non_empty if x.state == "done")
+    po_sec_pct, po_sec_in_pct = _calc_pcts(po_done_all, po_inprog_all, po_tot_all)
+    if not po_non_empty:
+        po_sec_state = "done" if (pro and pro.status == "done") else "idle"
+        po_sec_summary = "暂无采购明细"
+    elif po_done_all == po_tot_all:
+        po_sec_state = "done"
+        po_sec_pct = 100
+        po_sec_summary = f"{po_ready_cats}/{len(po_non_empty)} 类全部齐套 · 共 {po_tot_all} 项"
+    else:
+        po_sec_state = max((x.state for x in po_non_empty), key=lambda s: _RANK.get(s, 0))
+        if po_sec_state not in ("bad", "warn", "ok"):
+            po_sec_state = "ok"
+        po_sec_summary = f"{po_ready_cats}/{len(po_non_empty)} 类齐套 · 已到 {po_done_all}/{po_tot_all} 项"
+
+    sec_purchase = BreakdownSectionOut(
+        key="purchase", label="采购", state=po_sec_state,
+        summary=po_sec_summary, pct=po_sec_pct, in_progress_pct=po_sec_in_pct,
+        items=purchase_items_out,
+    )
+
+    # ==================== 2. 生产细分（钣金组 / 封板组 / 装配组） ====================
+    sm_ds = sheet_by_name.get("钣金装配")
+    sm_n2i = fields_by_sid.get(sm_ds.id, {}) if sm_ds else {}
+    sm_recs = recs_by_sid.get(sm_ds.id, []) if sm_ds else []
+    sm_tot = 0
+    sm_done = 0
+    sm_inprog = 0
+    for rec in sm_recs:
+        v = rec.values or {}
+        if not _first_cell(v, sm_n2i, ("名称", "图纸名称", "编号")):
+            continue
+        sm_tot += 1
+        prog = _cell_str(v, sm_n2i, "进度")
+        if prog in ("完成", "已完成"):
+            sm_done += 1
+        elif _first_cell(v, sm_n2i, ("工艺1发出日期", "工艺1完成日期", "工艺2发出日期", "工艺2完成日期")):
+            sm_inprog += 1
+
+    has_sealing_pkg = bool(do and any(
+        a.biz_id == do.id and a.biz_type == "order_start_output" and a.kind == "sealing_pkg" and a.pushed
+        for a in order_atts
+    ))
+
+    # 装配组前置备料提示（标准件 + 外协加工）
+    std_d, _, std_t = purchase_cat_stats.get("standard", (0, 0, 0))
+    out_d, _, out_t = purchase_cat_stats.get("outsource", (0, 0, 0))
+    asm_prep_parts: list[str] = []
+    if std_t > 0:
+        asm_prep_parts.append("标准件齐" if std_d == std_t else f"标准件 {std_d}/{std_t}")
+    if out_t > 0:
+        asm_prep_parts.append("外协齐" if out_d == out_t else f"外协 {out_d}/{out_t}")
+    asm_prep_hint = ("备料：" + " · ".join(asm_prep_parts)) if asm_prep_parts else None
+
+    produce_items_out: list[BreakdownItemOut] = []
+    waiting_design = (not grps) and (not design_done) and (first_draw_push_dt is None)
+
+    for g_key, g_label, is_optional in (
+        ("sheetmetal", "钣金组", False),
+        ("sealing", "封板组", True),
+        ("assembly", "装配组", False),
+    ):
+        g = grp_by_key.get(g_key)
+        if g:
+            wname = uid_name.get(g.worker_id or -1) or g_label
+            if g.status == "done":
+                done_d = _ensure_utc(g.done_at).astimezone(_CN_TZ).strftime("%m-%d") if g.done_at else ""
+                meta_txt = (
+                    f"钣金表 {sm_done}/{sm_tot}"
+                    if (g_key == "sheetmetal" and sm_tot > 0 and sm_done > 0)
+                    else None
+                )
+                produce_items_out.append(BreakdownItemOut(
+                    key=g_key, label=g_label, owner=wname, state="done",
+                    total=sm_tot if (g_key == "sheetmetal" and sm_tot > 0 and sm_done > 0) else 1,
+                    done=sm_tot if (g_key == "sheetmetal" and sm_tot > 0 and sm_done > 0) else 1,
+                    pct=100,
+                    summary=f"已完成{(' (' + done_d + ')') if done_d else ''}",
+                    meta=meta_txt,
+                    due_date=g.due_date,
+                ))
+            else:
+                stay = _stay_days(g.created_at, now_utc)
+                st_state, ov = _eval_state(stay, thresholds["produce"], g.due_date, today_cn, deliver_str)
+                if g_key == "sheetmetal" and sm_tot > 0 and (sm_done > 0 or sm_inprog > 0):
+                    pct, in_pct = _calc_pcts(sm_done, sm_inprog, sm_tot)
+                    summary = f"钣金表 {sm_done}/{sm_tot} 项完成（{pct}%）"
+                    meta_parts = [f"预计 {g.due_date[5:]}" + (" 已超期" if ov else "")] if g.due_date else [f"已停 {stay:.1f} 天"]
+                    produce_items_out.append(BreakdownItemOut(
+                        key=g_key, label=g_label, owner=wname, state=st_state,
+                        total=sm_tot, done=sm_done, in_progress=sm_inprog,
+                        pct=pct, in_progress_pct=in_pct,
+                        summary=summary, meta=" · ".join(meta_parts),
+                        days=stay, due_date=g.due_date,
+                    ))
+                else:
+                    meta_parts = []
+                    if g.due_date:
+                        meta_parts.append(f"预计 {g.due_date[5:]}" + (" 已超期" if ov else ""))
+                    if g_key == "sheetmetal" and sm_tot > 0:
+                        meta_parts.append(f"钣金清单共 {sm_tot} 项")
+                    if g_key == "assembly" and asm_prep_hint:
+                        meta_parts.append(asm_prep_hint)
+                    produce_items_out.append(BreakdownItemOut(
+                        key=g_key, label=g_label, owner=wname, state=st_state,
+                        total=1, done=0, in_progress=1, pct=0, in_progress_pct=50,
+                        summary=f"进行中 · 已 {stay:.1f} 天",
+                        meta=" · ".join(meta_parts) if meta_parts else None,
+                        days=stay, due_date=g.due_date,
+                    ))
+        else:
+            if is_optional:
+                if has_sealing_pkg and not (pro and pro.status == "done"):
+                    produce_items_out.append(BreakdownItemOut(
+                        key=g_key, label=g_label, owner="待派发", state="warn",
+                        total=1, done=0, pct=0, summary="设计已推封板图 · 待派发",
+                    ))
+                else:
+                    produce_items_out.append(BreakdownItemOut(
+                        key=g_key, label=g_label, owner="—", state="na",
+                        total=0, done=0, pct=0, summary="未派发（按需）",
+                    ))
+            else:
+                if pro and pro.status == "done":
+                    produce_items_out.append(BreakdownItemOut(
+                        key=g_key, label=g_label, owner="生产部", state="done",
+                        total=1, done=1, pct=100, summary="父生产单已完成",
+                    ))
+                else:
+                    produce_items_out.append(BreakdownItemOut(
+                        key=g_key, label=g_label, owner="待派发", state="idle",
+                        total=1, done=0, pct=0,
+                        summary="等设计推图" if waiting_design else ("未下单" if not pro else "待生产主管派发"),
+                        meta=asm_prep_hint if g_key == "assembly" else None,
+                    ))
+
+    active_prod_grps = [x for x in produce_items_out if x.state != "na"]
+    prod_done_grps = sum(1 for x in active_prod_grps if x.state == "done")
+    prod_tot_grps = len(active_prod_grps)
+    if pro and pro.status == "done":
+        prod_sec_state = "done"
+        prod_sec_pct = 100
+        prod_sec_in_pct = 0
+        prod_sec_summary = f"{prod_done_grps}/{prod_tot_grps} 组全部完成"
+    elif not pro or waiting_design:
+        prod_sec_state = "idle"
+        prod_sec_pct = 0
+        prod_sec_in_pct = 0
+        prod_sec_summary = "等设计推图" if waiting_design else "未下生产单"
+    else:
+        prod_sec_state = max((x.state for x in active_prod_grps), key=lambda s: _RANK.get(s, 0))
+        if prod_sec_state not in ("bad", "warn", "ok"):
+            prod_sec_state = "ok"
+        prod_sec_pct = round(sum(x.pct for x in active_prod_grps) / max(1, prod_tot_grps))
+        prod_sec_in_pct = min(
+            100 - prod_sec_pct,
+            round(sum(x.in_progress_pct for x in active_prod_grps) / max(1, prod_tot_grps)),
+        )
+        prod_sec_summary = (
+            f"{prod_done_grps}/{prod_tot_grps} 组完成"
+            + (f" · 钣金表 {sm_done}/{sm_tot}" if (sm_tot > 0 and (sm_done > 0 or sm_inprog > 0)) else "")
+        )
+
+    sec_produce = BreakdownSectionOut(
+        key="produce", label="生产", state=prod_sec_state,
+        owner=next((uid_name.get(u) for u in _lead_uids("produce", role_uids) if uid_name.get(u)), "生产部"),
+        summary=prod_sec_summary, pct=prod_sec_pct, in_progress_pct=prod_sec_in_pct,
+        items=produce_items_out,
+    )
+
+    # ==================== 3. 设计细分（BOM 5 表 + 5 类图纸包 + 发货资料） ====================
+    design_owner = uid_name.get(do.worker_id or -1) if do else None
+    design_items_out: list[BreakdownItemOut] = []
+
+    # 3.1 BOM 5 张表导入情况
+    bom_done = 0
+    bom_missing: list[str] = []
+    for full_nm, short_nm in _DESIGN_BOM_SHEETS:
+        ds = sheet_by_name.get(full_nm)
+        has_rows = False
+        if ds:
+            if ds.imported_at is not None:
+                has_rows = True
+            else:
+                n2i = fields_by_sid.get(ds.id, {})
+                for rec in recs_by_sid.get(ds.id, []):
+                    if _first_cell(rec.values or {}, n2i, ("名称", "项目", "材料类别", "图纸名称", "规格型号")):
+                        has_rows = True
+                        break
+        if has_rows:
+            bom_done += 1
+        else:
+            bom_missing.append(short_nm)
+
+    bom_pct = round(bom_done / len(_DESIGN_BOM_SHEETS) * 100)
+    bom_state = "done" if bom_done == len(_DESIGN_BOM_SHEETS) else ("ok" if bom_done > 0 else "idle")
+    design_items_out.append(BreakdownItemOut(
+        key="bom_sheets", label="BOM 清单导入", owner=design_owner or "设计部",
+        state=bom_state, total=len(_DESIGN_BOM_SHEETS), done=bom_done,
+        pct=bom_pct, summary=f"已导 {bom_done}/{len(_DESIGN_BOM_SHEETS)} 张",
+        meta=("5 张全齐" if not bom_missing else f"未导/空表：{'、'.join(bom_missing)}"),
+    ))
+
+    # 3.2 5 类生产图纸包（未传 / 已传待推送 / 已推送）
+    design_start_atts = [
+        a for a in order_atts if do and a.biz_id == do.id and a.biz_type == "order_start_output"
+    ]
+    pushed_pkg_cnt = 0
+    unpushed_pkg_cnt = 0
+    for so in DEPTS["design"]["start_outputs"]:
+        k = so["k"]
+        lbl = so["label"]
+        target_txt, opt_pkg = _DESIGN_DRAWING_TARGETS.get(k, ("", False))
+        atts = [a for a in design_start_atts if a.kind == k]
+        p_cnt = sum(1 for a in atts if a.pushed)
+        u_cnt = sum(1 for a in atts if not a.pushed)
+        if p_cnt > 0 and u_cnt == 0:
+            pushed_pkg_cnt += 1
+            design_items_out.append(BreakdownItemOut(
+                key=k, label=lbl, owner=target_txt, state="done",
+                total=p_cnt, done=p_cnt, pct=100, summary=f"已推送（{p_cnt} 份）",
+            ))
+        elif p_cnt > 0 and u_cnt > 0:
+            pushed_pkg_cnt += 1
+            unpushed_pkg_cnt += 1
+            design_items_out.append(BreakdownItemOut(
+                key=k, label=lbl, owner=target_txt, state="warn",
+                total=p_cnt + u_cnt, done=p_cnt, in_progress=u_cnt,
+                pct=round(p_cnt / (p_cnt + u_cnt) * 100),
+                in_progress_pct=100 - round(p_cnt / (p_cnt + u_cnt) * 100),
+                summary=f"已推 {p_cnt} · 待推 {u_cnt}",
+                meta="有新传图纸未点推送",
+            ))
+        elif u_cnt > 0:
+            unpushed_pkg_cnt += 1
+            design_items_out.append(BreakdownItemOut(
+                key=k, label=lbl, owner=target_txt, state="warn",
+                total=u_cnt, done=0, in_progress=u_cnt, pct=0, in_progress_pct=50,
+                summary=f"已传待推送（{u_cnt} 份）",
+                meta="下游不可见，请点推送",
+            ))
+        else:
+            design_items_out.append(BreakdownItemOut(
+                key=k, label=lbl, owner=target_txt,
+                state="na" if opt_pkg else "idle",
+                total=0, done=0, pct=0,
+                summary="未上传（按需）" if opt_pkg else "未上传",
+            ))
+
+    # 3.3 发货资料（说明书 + 铭牌，可选）
+    design_out_atts = [
+        a for a in order_atts if do and a.biz_id == do.id and a.biz_type == "order_output"
+    ]
+    has_manual = any(a.kind == "manual" for a in design_out_atts)
+    has_nameplate = any(a.kind == "nameplate" for a in design_out_atts)
+    ship_doc_done = int(has_manual) + int(has_nameplate)
+    design_items_out.append(BreakdownItemOut(
+        key="ship_docs", label="发货资料（选填）", owner="→ 物流",
+        state="done" if ship_doc_done == 2 else ("ok" if ship_doc_done == 1 else "na"),
+        total=2, done=ship_doc_done, pct=ship_doc_done * 50,
+        summary=f"已传 {ship_doc_done}/2",
+        meta=f"说明书{'✓' if has_manual else '未传'} · 铭牌{'✓' if has_nameplate else '未传'}",
+    ))
+
+    if not do:
+        des_sec_state, des_sec_pct, des_sec_summary = "idle", 0, "未下设计单"
+    elif do.status == "done":
+        des_sec_state = "warn" if unpushed_pkg_cnt > 0 else "done"
+        des_sec_pct = 100
+        des_sec_summary = (
+            f"已完成 · 清单 {bom_done}/5 · 图纸 {pushed_pkg_cnt}/5 推"
+            + (f"（{unpushed_pkg_cnt} 待推）" if unpushed_pkg_cnt else "")
+        )
+    else:
+        is_wait = do.status in ("pending_assign", "assigned")
+        th = thresholds["design_wait" if is_wait else "design"]
+        sdt = do.created_at if is_wait else (_parse_ymd_utc(do.start_date) or do.created_at)
+        des_sec_state, _ = _eval_state(
+            _stay_days(sdt, now_utc), th, None if is_wait else do.due_date, today_cn, deliver_str
+        )
+        des_sec_pct = round((bom_done + pushed_pkg_cnt) / 10 * 100)
+        des_sec_summary = (
+            f"清单 {bom_done}/5 · 图纸 {pushed_pkg_cnt}/5 已推"
+            + (f" · {unpushed_pkg_cnt} 待推" if unpushed_pkg_cnt else "")
+        )
+
+    sec_design = BreakdownSectionOut(
+        key="design", label="设计", state=des_sec_state,
+        owner=design_owner or "设计部",
+        summary=des_sec_summary, pct=des_sec_pct,
+        items=design_items_out,
+    )
+
+    # ==================== 4. 电工细分（4 步流） ====================
+    elec_owner = uid_name.get(eo.worker_id or -1) if eo else None
+    elec_items_out: list[BreakdownItemOut] = []
+    if not eo:
+        sec_electric = BreakdownSectionOut(
+            key="electric", label="电工", state="idle", owner="未下单",
+            summary="未下电工单", pct=0, items=[],
+        )
+    else:
+        mb_done = bool(eo.mainboard_done_flag or eo.done_date or eo.status == "done")
+        wire_done = bool(eo.electric_done_flag or eo.wire_done_date or eo.status == "done")
+        circ_atts = [
+            a for a in order_atts if a.biz_id == eo.id and a.biz_type == "order_output" and a.kind == "circuit"
+        ]
+        circ_pushed = any(a.pushed for a in circ_atts)
+        circ_unpushed = bool(circ_atts) and not circ_pushed
+
+        elec_items_out.append(BreakdownItemOut(
+            key="plist", label="电器采购清单", owner=elec_owner or "电工部",
+            state="done" if elec_has_plist else "idle",
+            total=1, done=1 if elec_has_plist else 0, pct=100 if elec_has_plist else 0,
+            summary="已推送采购" if elec_has_plist else "未上传",
+        ))
+
+        if mb_done:
+            elec_items_out.append(BreakdownItemOut(
+                key="mainboard", label="主板完成", owner=elec_owner or "电工部",
+                state="done", total=1, done=1, pct=100,
+                summary=f"已完成{(' (' + eo.done_date[5:] + ')') if eo.done_date else ''}",
+                due_date=eo.due_date,
+            ))
+        else:
+            e_stay = _stay_days(_parse_ymd_utc(eo.start_date) or eo.created_at, now_utc)
+            e_st, e_ov = _eval_state(e_stay, thresholds["electric"], eo.due_date, today_cn, deliver_str)
+            elec_items_out.append(BreakdownItemOut(
+                key="mainboard", label="主板完成", owner=elec_owner or "待分派",
+                state=e_st if eo.status != "pending_assign" else "idle",
+                total=1, done=0, in_progress=1 if eo.status == "in_progress" else 0,
+                pct=0, in_progress_pct=50 if eo.status == "in_progress" else 0,
+                summary=("待分派" if eo.status == "pending_assign" else f"进行中 · {e_stay:.1f}天"),
+                meta=(f"预计 {eo.due_date[5:]}" + (" 已超期" if e_ov else "")) if eo.due_date else None,
+                days=e_stay, due_date=eo.due_date,
+            ))
+
+        if wire_done:
+            elec_items_out.append(BreakdownItemOut(
+                key="wiring", label="安装调试 / 接线", owner=elec_owner or "电工部",
+                state="done", total=1, done=1, pct=100,
+                summary=f"已完成{(' (' + eo.wire_done_date[5:] + ')') if eo.wire_done_date else ''}",
+            ))
+        else:
+            elec_items_out.append(BreakdownItemOut(
+                key="wiring", label="安装调试 / 接线", owner=elec_owner or "电工部",
+                state="ok" if mb_done else "idle",
+                total=1, done=0, in_progress=1 if mb_done else 0,
+                pct=0, in_progress_pct=50 if mb_done else 0,
+                summary="进行中" if mb_done else "待主板完成",
+            ))
+
+        elec_items_out.append(BreakdownItemOut(
+            key="circuit", label="电路图推送", owner="→ 物流",
+            state="done" if circ_pushed else ("warn" if circ_unpushed else ("warn" if wire_done else "idle")),
+            total=1, done=1 if circ_pushed else 0, in_progress=1 if circ_unpushed else 0,
+            pct=100 if circ_pushed else 0, in_progress_pct=50 if circ_unpushed else 0,
+            summary="已推送物流" if circ_pushed else ("已传待推送" if circ_unpushed else ("接线已完，缺电路图" if wire_done else "未上传")),
+        ))
+
+        e_done_steps = sum(1 for x in elec_items_out if x.state == "done")
+        e_sec_pct = round(e_done_steps / len(elec_items_out) * 100)
+        if wire_done:
+            e_sec_state = "done"
+        else:
+            e_stay = _stay_days(_parse_ymd_utc(eo.start_date) or eo.created_at, now_utc)
+            e_sec_state, _ = _eval_state(e_stay, thresholds["electric"], eo.due_date, today_cn, deliver_str)
+        sec_electric = BreakdownSectionOut(
+            key="electric", label="电工", state=e_sec_state,
+            owner=elec_owner or "待分派",
+            summary=f"已完成 {e_done_steps}/4 步", pct=e_sec_pct,
+            items=elec_items_out,
+        )
+
+    # ==================== 5. 质检细分（3 步流） ====================
+    asm_handed = bool(asm and asm.status == "done" and asm.quality_queued)
+    q_done = bool(asm and asm.quality_done_at)
+    q_items_out = [
+        BreakdownItemOut(
+            key="asm_handover", label="装配交接", owner="装配组",
+            state="done" if (asm_handed or q_done) else "idle",
+            total=1, done=1 if (asm_handed or q_done) else 0,
+            pct=100 if (asm_handed or q_done) else 0,
+            summary="已交接质检" if (asm_handed or q_done) else "待装配完成",
+        ),
+        BreakdownItemOut(
+            key="quality_report", label="验收单上传", owner="质检部",
+            state="done" if qr_count > 0 else ("warn" if (asm_handed and not q_done) else "idle"),
+            total=1, done=1 if qr_count > 0 else 0, pct=100 if qr_count > 0 else 0,
+            summary=f"已上传（{qr_count} 份）" if qr_count > 0 else "未上传",
+        ),
+        BreakdownItemOut(
+            key="quality_confirm", label="质检确认完成", owner="质检部",
+            state=(
+                "done" if q_done else (
+                    _eval_state(
+                        _stay_days(asm.done_at or asm.created_at, now_utc),
+                        thresholds["quality"], None, today_cn, deliver_str,
+                    )[0] if asm_handed else "idle"
+                )
+            ),
+            total=1, done=1 if q_done else 0, in_progress=1 if (asm_handed and not q_done) else 0,
+            pct=100 if q_done else 0, in_progress_pct=50 if (asm_handed and not q_done) else 0,
+            summary=(
+                f"已通过 ({_ensure_utc(asm.quality_done_at).astimezone(_CN_TZ).strftime('%m-%d')})"
+                if q_done and asm and asm.quality_done_at
+                else (f"待检 · {_stay_days(asm.done_at or asm.created_at, now_utc):.1f}天" if asm_handed and asm else "待交接")
+            ),
+        ),
+    ]
+    q_done_steps = sum(1 for x in q_items_out if x.state == "done")
+    q_sec_state = "done" if q_done else (q_items_out[2].state if asm_handed else "idle")
+    sec_quality = BreakdownSectionOut(
+        key="quality", label="质检", state=q_sec_state, owner="质检部",
+        summary=f"已完成 {q_done_steps}/3 步", pct=round(q_done_steps / 3 * 100),
+        items=q_items_out,
+    )
+
+    # ==================== 6. 发货细分（4 步流，严格脱敏） ====================
+    can_ship, gate_missing = _gate(orders)
+    need_q_gate = bool(asm and asm.quality_queued and not asm.quality_done_at)
+    full_missing = list(gate_missing) + (["质检部"] if need_q_gate else [])
+    gate_total = max(1, len({o.dept for o in orders}) + (1 if (asm and asm.quality_queued) else 0))
+    gate_done = max(0, gate_total - len(full_missing)) if orders else 0
+
+    pack_st = (sh.packlist_status or "none") if sh else "none"
+    has_receiver = bool(sh and (
+        (sh.receiver_name or "").strip()
+        or (sh.receiver_company or "").strip()
+        or (sh.receiver_addr or "").strip()
+    ))
+    is_shipped = bool(sh and sh.status == "shipped")
+
+    ship_items_out = [
+        BreakdownItemOut(
+            key="gate", label="发货闸门齐套", owner="各部门",
+            state="done" if (can_ship and not need_q_gate) else ("ok" if gate_done > 0 else "idle"),
+            total=gate_total, done=gate_done,
+            pct=100 if (can_ship and not need_q_gate) else round(gate_done / gate_total * 100),
+            summary="全部齐套可发" if (can_ship and not need_q_gate) else f"已齐 {gate_done}/{gate_total}",
+            meta=("缺：" + "、".join(full_missing)) if full_missing else None,
+        ),
+        BreakdownItemOut(
+            key="packlist", label="仓库备货清单", owner="仓库",
+            state="done" if pack_st == "ready" else ("ok" if pack_st == "requested" else "idle"),
+            total=1, done=1 if pack_st == "ready" else 0, in_progress=1 if pack_st == "requested" else 0,
+            pct=100 if pack_st == "ready" else 0, in_progress_pct=50 if pack_st == "requested" else 0,
+            summary="已备货完成" if pack_st == "ready" else ("待仓库备货" if pack_st == "requested" else "未推送仓库"),
+        ),
+        BreakdownItemOut(
+            key="receiver", label="收货信息", owner="销售/物流",
+            state="done" if has_receiver else "idle",
+            total=1, done=1 if has_receiver else 0, pct=100 if has_receiver else 0,
+            summary="已填写" if has_receiver else "待补全",
+        ),
+        BreakdownItemOut(
+            key="confirm", label="确认发货", owner="物流",
+            state="done" if is_shipped else ("ok" if (can_ship and not need_q_gate) else "idle"),
+            total=1, done=1 if is_shipped else 0, pct=100 if is_shipped else 0,
+            summary="已发货" if is_shipped else ("可安排发货" if (can_ship and not need_q_gate) else "待齐套"),
+        ),
+    ]
+    ship_done_steps = sum(1 for x in ship_items_out if x.state == "done")
+    if is_shipped:
+        ship_sec_state = "done"
+    elif can_ship and not need_q_gate:
+        done_dts = [_parse_ymd_utc(o.wire_done_date or o.done_date) for o in orders]
+        done_dts = [d for d in done_dts if d]
+        if asm and asm.quality_done_at:
+            done_dts.append(_ensure_utc(asm.quality_done_at))
+        sdt = max(done_dts) if done_dts else (sh.created_at if sh else p.created_at)
+        ship_sec_state, _ = _eval_state(_stay_days(sdt, now_utc), thresholds["ship"], deliver_str, today_cn)
+    else:
+        ship_sec_state = "idle"
+
+    sec_ship = BreakdownSectionOut(
+        key="ship", label="发货", state=ship_sec_state, owner="物流",
+        summary=f"已完成 {ship_done_steps}/4 步", pct=round(ship_done_steps / 4 * 100),
+        items=ship_items_out,
+    )
+
+    return PipelineBreakdownOut(
+        project_id=p.id,
+        code=p.code,
+        name=p.name,
+        updated_at=now_utc.astimezone(_CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        sections=[sec_design, sec_purchase, sec_produce, sec_electric, sec_quality, sec_ship],
+    )
+
+
+@router.get("/{project_id}/breakdown", response_model=PipelineBreakdownOut)
+async def get_pipeline_breakdown(
+    project_id: int,
+    _: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """单台机器各板块细分齐套进度（采购 5 清单 / 生产 3 组 / 设计图纸与BOM / 电工 / 质检 / 发货）。"""
+    return await build_pipeline_breakdown(db, project_id)

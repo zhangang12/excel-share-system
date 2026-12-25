@@ -13,13 +13,49 @@ interface H5Board {
   updated_at: string
 }
 
+interface H5BreakdownItem {
+  key: string
+  label: string
+  owner?: string | null
+  state: 'done' | 'ok' | 'warn' | 'bad' | 'idle' | 'na'
+  total: number
+  done: number
+  in_progress: number
+  pct: number
+  in_progress_pct: number
+  summary: string
+  meta?: string | null
+}
+
+interface H5BreakdownSection {
+  key: string
+  label: string
+  state: string
+  owner?: string | null
+  summary: string
+  pct: number
+  in_progress_pct: number
+  items: H5BreakdownItem[]
+}
+
+interface H5Breakdown {
+  project_id: number
+  sections: H5BreakdownSection[]
+}
+
 const router = useRouter()
 const board = ref<H5Board | null>(null)
 const loading = ref(true)
 const err = ref('')
 const filter = ref<'all' | 'mine' | 'bad' | 'warn'>('all')
 const expandedId = ref<number | null>(null)
+const activeTab = ref<string>('all')
 const urgingId = ref<number | null>(null)
+
+const breakdownMap = ref<Record<number, H5Breakdown>>({})
+const breakdownLoading = ref<Record<number, boolean>>({})
+const breakdownErr = ref<Record<number, string>>({})
+const BD_STAGES = new Set(['design', 'purchase', 'produce', 'electric', 'quality', 'ship'])
 
 const sheetOpen = ref(false)
 const sheetItem = ref<H5PipelineItem | null>(null)
@@ -42,12 +78,66 @@ const list = computed(() => {
   return items
 })
 
-async function load() {
+async function ensureBreakdown(pid: number, force = false) {
+  if (!force && breakdownMap.value[pid]) return
+  if (breakdownLoading.value[pid]) return
+  breakdownLoading.value = { ...breakdownLoading.value, [pid]: true }
+  breakdownErr.value = { ...breakdownErr.value, [pid]: '' }
+  try {
+    const { data } = await http.get(`/pipeline/${pid}/breakdown`)
+    breakdownMap.value = { ...breakdownMap.value, [pid]: data }
+  } catch (e: any) {
+    breakdownErr.value = { ...breakdownErr.value, [pid]: errText(e, '加载细分进度失败') }
+  } finally {
+    breakdownLoading.value = { ...breakdownLoading.value, [pid]: false }
+  }
+}
+
+function toggleCard(it: H5PipelineItem) {
+  if (expandedId.value === it.project_id) {
+    expandedId.value = null
+    return
+  }
+  expandedId.value = it.project_id
+  activeTab.value = BD_STAGES.has(it.blocker_stage) ? it.blocker_stage : 'all'
+  ensureBreakdown(it.project_id)
+}
+
+function selectStage(pid: number, key: string) {
+  if (!BD_STAGES.has(key)) return
+  activeTab.value = activeTab.value === key ? 'all' : key
+  ensureBreakdown(pid)
+}
+
+function h5Sections(pid: number): H5BreakdownSection[] {
+  const bd = breakdownMap.value[pid]
+  if (!bd) return []
+  if (activeTab.value === 'all') {
+    const rank: Record<string, number> = { bad: 3, warn: 2, ok: 1, done: 0, idle: -1 }
+    const order: Record<string, number> = { purchase: 0, produce: 1, design: 2, electric: 3, quality: 4, ship: 5 }
+    return [...bd.sections].sort((a, b) => {
+      const ra = rank[a.state] ?? -1
+      const rb = rank[b.state] ?? -1
+      if (ra !== rb) return rb - ra
+      return (order[a.key] ?? 9) - (order[b.key] ?? 9)
+    })
+  }
+  return bd.sections.filter(s => s.key === activeTab.value)
+}
+
+async function load(clearCache = false) {
   loading.value = true
   err.value = ''
   try {
     const { data } = await http.get('/pipeline/board')
     board.value = data
+    if (clearCache) {
+      breakdownMap.value = {}
+      breakdownErr.value = {}
+    }
+    if (expandedId.value !== null) {
+      ensureBreakdown(expandedId.value, clearCache)
+    }
   } catch (e: any) {
     err.value = errText(e, '加载输送线失败')
   } finally {
@@ -90,7 +180,7 @@ onMounted(load)
             共 {{ board?.counts.total || 0 }} 台
           </div>
         </div>
-        <button type="button" class="tbtn" @click="load">刷新</button>
+        <button type="button" class="tbtn" @click="load(true)">刷新</button>
       </header>
 
       <div class="filters">
@@ -106,7 +196,7 @@ onMounted(load)
         <div v-else-if="!list.length" class="empty">暂无符合条件的在制机器</div>
 
         <div v-for="it in list" :key="it.project_id" class="card" :class="`lv-${it.level}`">
-          <div class="c-top" @click="expandedId = expandedId === it.project_id ? null : it.project_id">
+          <div class="c-top" @click="toggleCard(it)">
             <div class="c-line1">
               <span class="c-code">{{ it.code }} {{ it.name }}</span>
               <span class="tag" :class="`tag-${it.level}`">
@@ -135,10 +225,20 @@ onMounted(load)
             </template>
           </div>
 
-          <!-- 展开 7 站详情 + 动作按钮 -->
+          <!-- 展开 7 站详情 + 各板块细分进度条 + 动作按钮 -->
           <div v-if="expandedId === it.project_id" class="c-exp">
             <div class="st-grid">
-              <div v-for="s in it.stages" :key="s.key" class="st-cell">
+              <button
+                v-for="s in it.stages"
+                :key="s.key"
+                type="button"
+                class="st-cell"
+                :class="{
+                  'is-tap': BD_STAGES.has(s.key),
+                  'is-on': activeTab === s.key,
+                }"
+                @click="selectStage(it.project_id, s.key)"
+              >
                 <div class="st-l">{{ s.label }}</div>
                 <div class="st-v" :class="`st-${s.state}`">
                   <template v-if="s.key === 'order' && s.days != null">{{ s.days.toFixed(1) }}天</template>
@@ -146,8 +246,73 @@ onMounted(load)
                   <template v-else-if="s.days != null">{{ s.days.toFixed(1) }}天</template>
                   <template v-else>{{ s.owner }}</template>
                 </div>
+              </button>
+            </div>
+
+            <!-- 板块细分进度 -->
+            <div class="bd-box">
+              <div class="bd-hd">
+                <span class="bd-ttl">
+                  {{ activeTab === 'all' ? '全部板块细分进度' : `${h5Sections(it.project_id)[0]?.label || ''}细分进度` }}
+                </span>
+                <div class="bd-hd-r">
+                  <span class="bd-lg"><i></i>已到</span>
+                  <span class="bd-lg is-p"><i></i>在途</span>
+                  <button
+                    type="button"
+                    class="bd-toggle"
+                    @click="activeTab = activeTab === 'all' ? (BD_STAGES.has(it.blocker_stage) ? it.blocker_stage : 'purchase') : 'all'"
+                  >{{ activeTab === 'all' ? '看主卡点' : '看全部' }}</button>
+                </div>
+              </div>
+
+              <div v-if="breakdownLoading[it.project_id] && !breakdownMap[it.project_id]" class="bd-msg">
+                正在加载细分进度…
+              </div>
+              <div v-else-if="breakdownErr[it.project_id]" class="bd-msg is-err">
+                {{ breakdownErr[it.project_id] }}
+                <button type="button" class="bd-retry" @click="ensureBreakdown(it.project_id, true)">重试</button>
+              </div>
+              <div v-else class="bd-secs">
+                <div v-for="sec in h5Sections(it.project_id)" :key="sec.key" class="bd-sec">
+                  <div class="bd-sec-hd">
+                    <span class="bd-sec-nm">
+                      <span class="bd-dot" :class="`dot-${sec.state}`"></span>
+                      {{ sec.label }}
+                    </span>
+                    <span class="bd-sec-sum">{{ sec.summary }}</span>
+                  </div>
+                  <div v-if="!sec.items.length" class="bd-none">暂无细分项</div>
+                  <div v-else class="bd-list">
+                    <div
+                      v-for="row in sec.items"
+                      :key="row.key"
+                      class="bd-row"
+                      :class="`row-${row.state}`"
+                    >
+                      <div class="bd-row-t">
+                        <span class="bd-row-l">
+                          <span class="bd-row-lbl">{{ row.label }}</span>
+                          <span v-if="row.owner && row.owner !== '—'" class="bd-row-own">{{ row.owner }}</span>
+                        </span>
+                        <span class="bd-row-s" :class="`stx-${row.state}`">{{ row.summary }}</span>
+                      </div>
+                      <div class="bd-bar">
+                        <span v-if="row.pct > 0" class="bd-f is-done" :style="{ width: row.pct + '%' }"></span>
+                        <span
+                          v-if="row.in_progress_pct > 0"
+                          class="bd-f"
+                          :class="row.state === 'bad' ? 'is-bad' : (row.state === 'warn' ? 'is-warn' : 'is-prog')"
+                          :style="{ width: row.in_progress_pct + '%' }"
+                        ></span>
+                      </div>
+                      <div v-if="row.meta" class="bd-meta" :class="`m-${row.state}`">{{ row.meta }}</div>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
+
             <div class="c-ops">
               <button type="button" class="btn-ghost" @click="openSheet(it, 'upstream')">被上游卡住</button>
               <button type="button" class="btn-blue" @click="openSheet(it, 'self')">填完成日期</button>
@@ -164,7 +329,7 @@ onMounted(load)
       :default-stage="sheetStage"
       :default-kind="sheetKind"
       @close="sheetOpen = false"
-      @saved="load"
+      @saved="load(true)"
     />
   </div>
 </template>
@@ -229,14 +394,88 @@ onMounted(load)
   background: rgba(24,32,50,.04); font-size: 12px; color: var(--h5-ink-2); line-height: 1.45;
 }
 .c-exp { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(24,32,50,.07); display: flex; flex-direction: column; gap: 10px }
-.st-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; text-align: center }
+.st-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; text-align: center }
+.st-cell {
+  border: 1px solid transparent; background: transparent; border-radius: 8px;
+  padding: 5px 2px; font-family: var(--h5-font); cursor: default;
+}
+.st-cell.is-tap { cursor: pointer; background: rgba(24,32,50,.03) }
+.st-cell.is-on {
+  background: rgba(43,110,246,.1); border-color: rgba(43,110,246,.45);
+}
 .st-l { font-size: 11px; color: var(--h5-ink-3) }
+.st-cell.is-on .st-l { color: var(--h5-blue); font-weight: 600 }
 .st-v { font-size: 11px; margin-top: 3px; font-weight: 600; font-variant-numeric: tabular-nums }
 .st-done { color: var(--h5-good) }
 .st-ok { color: var(--h5-good) }
 .st-warn { color: var(--h5-warn) }
 .st-bad { color: var(--h5-danger) }
 .st-idle { color: var(--h5-ink-4); font-weight: 400 }
+
+/* 细分进度条卡片 */
+.bd-box {
+  background: rgba(24,32,50,.035);
+  border-radius: 12px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bd-hd { display: flex; align-items: center; justify-content: space-between; gap: 6px }
+.bd-ttl { font-size: 12px; font-weight: 700; color: var(--h5-ink) }
+.bd-hd-r { display: flex; align-items: center; gap: 8px }
+.bd-lg { font-size: 10.5px; color: var(--h5-ink-3); display: inline-flex; align-items: center; gap: 3px }
+.bd-lg i { width: 7px; height: 7px; border-radius: 2px; background: var(--h5-good); display: inline-block }
+.bd-lg.is-p i { background: var(--h5-blue) }
+.bd-toggle {
+  border: 1px solid rgba(43,110,246,.3); background: #fff; color: var(--h5-blue);
+  border-radius: 999px; padding: 2px 9px; font: 600 11px var(--h5-font); cursor: pointer;
+}
+.bd-msg { text-align: center; font-size: 12px; color: var(--h5-ink-3); padding: 10px 0 }
+.bd-msg.is-err { color: var(--h5-danger) }
+.bd-retry { border: 0; background: none; color: var(--h5-blue); font-size: 12px; cursor: pointer; margin-left: 6px }
+
+.bd-secs { display: flex; flex-direction: column; gap: 8px }
+.bd-sec {
+  background: rgba(255,255,255,.88); border: 1px solid rgba(255,255,255,.95);
+  border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 7px;
+}
+.bd-sec-hd { display: flex; align-items: center; justify-content: space-between; gap: 6px }
+.bd-sec-nm { font-size: 12.5px; font-weight: 700; color: var(--h5-ink); display: inline-flex; align-items: center; gap: 5px }
+.bd-sec-sum { font-size: 11px; color: var(--h5-ink-3); font-variant-numeric: tabular-nums }
+.bd-dot { width: 6px; height: 6px; border-radius: 50%; background: #cfd5dd }
+.dot-done { background: var(--h5-good) }
+.dot-ok { background: var(--h5-blue) }
+.dot-warn { background: var(--h5-warn) }
+.dot-bad { background: var(--h5-danger) }
+.bd-none { font-size: 11.5px; color: var(--h5-ink-4) }
+
+.bd-list { display: flex; flex-direction: column; gap: 7px }
+.bd-row { display: flex; flex-direction: column; gap: 3px }
+.bd-row.row-na { opacity: .65 }
+.bd-row-t { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px }
+.bd-row-l { display: inline-flex; align-items: center; gap: 5px; min-width: 0 }
+.bd-row-lbl { font-weight: 600; color: var(--h5-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.bd-row-own {
+  font-size: 10.5px; color: var(--h5-ink-3); background: rgba(24,32,50,.05);
+  padding: 0 5px; border-radius: 4px; white-space: nowrap;
+}
+.bd-row-s { font-size: 11px; color: var(--h5-ink-2); font-variant-numeric: tabular-nums; white-space: nowrap }
+.stx-done { color: var(--h5-good); font-weight: 600 }
+.stx-bad { color: var(--h5-danger); font-weight: 600 }
+.stx-warn { color: var(--h5-warn); font-weight: 600 }
+.stx-na, .stx-idle { color: var(--h5-ink-4) }
+
+.bd-bar { height: 6px; border-radius: 3px; background: rgba(24,32,50,.08); overflow: hidden; display: flex }
+.bd-f { height: 100%; transition: width .2s ease }
+.bd-f.is-done { background: var(--h5-good) }
+.bd-f.is-prog { background: var(--h5-blue) }
+.bd-f.is-warn { background: var(--h5-warn) }
+.bd-f.is-bad { background: var(--h5-danger) }
+
+.bd-meta { font-size: 10.5px; color: var(--h5-ink-3) }
+.bd-meta.m-bad { color: var(--h5-danger); font-weight: 500 }
+.bd-meta.m-warn { color: var(--h5-warn); font-weight: 500 }
 
 .c-ops { display: flex; gap: 8px }
 .c-ops button { flex: 1; padding: 8px 6px; border-radius: 10px; font: 600 12.5px var(--h5-font); cursor: pointer }

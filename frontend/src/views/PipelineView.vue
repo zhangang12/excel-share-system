@@ -6,6 +6,8 @@ import { Refresh, Setting, FullScreen, Search } from '@element-plus/icons-vue'
 import {
   pipelineApi,
   type PipelineBoard,
+  type PipelineBreakdown,
+  type PipelineBreakdownSection,
   type PipelineItem,
 } from '@/api/pipeline'
 import { useAuthStore } from '@/stores/auth'
@@ -22,6 +24,14 @@ const deptFilter = ref('')
 const includeSpare = ref(false)
 const levelFilter = ref<'all' | 'mine' | 'bad' | 'warn'>('all')
 const openId = ref<number | null>(null)
+const openTab = ref<string>('all')
+
+// 单机板块细分进度缓存（按需懒加载，不拖慢主列表）
+const breakdownMap = ref<Record<number, PipelineBreakdown>>({})
+const breakdownLoading = ref<Record<number, boolean>>({})
+const breakdownError = ref<Record<number, string>>({})
+
+const BREAKDOWN_STAGES = new Set(['design', 'purchase', 'produce', 'electric', 'quality', 'ship'])
 
 // 卡点说明弹窗
 const noteVisible = ref(false)
@@ -40,13 +50,39 @@ let timer: number | undefined
 
 const canViewDetail = computed(() => auth.hasMenu('list'))
 
-async function load() {
+async function ensureBreakdown(pid: number, force = false) {
+  if (!force && breakdownMap.value[pid]) return
+  if (breakdownLoading.value[pid]) return
+  breakdownLoading.value = { ...breakdownLoading.value, [pid]: true }
+  breakdownError.value = { ...breakdownError.value, [pid]: '' }
+  try {
+    const data = await pipelineApi.getBreakdown(pid)
+    breakdownMap.value = { ...breakdownMap.value, [pid]: data }
+  } catch (e: any) {
+    breakdownError.value = {
+      ...breakdownError.value,
+      [pid]: e?.response?.data?.detail || '加载细分进度失败',
+    }
+  } finally {
+    breakdownLoading.value = { ...breakdownLoading.value, [pid]: false }
+  }
+}
+
+async function load(clearCache = false) {
   loading.value = true
   try {
     const res = await pipelineApi.getBoard({ include_spare: includeSpare.value })
     board.value = res
+    if (clearCache) {
+      breakdownMap.value = {}
+      breakdownError.value = {}
+    }
     if (openId.value === null && res.items.length && res.items[0].level !== 'ok') {
       openId.value = res.items[0].project_id
+      openTab.value = 'all'
+    }
+    if (openId.value !== null && res.items.some(x => x.project_id === openId.value)) {
+      ensureBreakdown(openId.value, clearCache)
     }
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.detail || '加载输送线失败')
@@ -75,7 +111,59 @@ const filteredItems = computed<PipelineItem[]>(() => {
 })
 
 function toggleRow(pid: number) {
-  openId.value = openId.value === pid ? null : pid
+  if (openId.value === pid) {
+    openId.value = null
+  } else {
+    openId.value = pid
+    openTab.value = 'all'
+    ensureBreakdown(pid)
+  }
+}
+
+function clickStage(pid: number, stageKey: string) {
+  if (!BREAKDOWN_STAGES.has(stageKey)) {
+    toggleRow(pid)
+    return
+  }
+  if (openId.value === pid && openTab.value === stageKey) {
+    openId.value = null
+    return
+  }
+  openId.value = pid
+  openTab.value = stageKey
+  ensureBreakdown(pid)
+}
+
+function visibleSections(pid: number): PipelineBreakdownSection[] {
+  const bd = breakdownMap.value[pid]
+  if (!bd) return []
+  if (openTab.value === 'all') {
+    // 全部总览：红/黄/进行中优先，再按流程顺序排（保留采购/生产靠前易扫视）
+    const rank: Record<string, number> = { bad: 3, warn: 2, ok: 1, done: 0, idle: -1 }
+    const order: Record<string, number> = { purchase: 0, produce: 1, design: 2, electric: 3, quality: 4, ship: 5 }
+    return [...bd.sections].sort((a, b) => {
+      const ra = rank[a.state] ?? -1
+      const rb = rank[b.state] ?? -1
+      if (ra !== rb) return rb - ra
+      return (order[a.key] ?? 9) - (order[b.key] ?? 9)
+    })
+  }
+  return bd.sections.filter(s => s.key === openTab.value)
+}
+
+function sectionBadgeText(st: string): string {
+  if (st === 'done') return '已完成'
+  if (st === 'bad') return '红灯'
+  if (st === 'warn') return '黄灯'
+  if (st === 'ok') return '进行中'
+  return '待开始'
+}
+
+function sectionBadgeVariant(st: string): 'success' | 'danger' | 'warn' | 'info' {
+  if (st === 'done') return 'success'
+  if (st === 'bad') return 'danger'
+  if (st === 'warn') return 'warn'
+  return 'info'
 }
 
 function toggleDept(k: string) {
@@ -177,9 +265,9 @@ onUnmounted(() => {
         <el-select v-model="deptFilter" placeholder="全部部门" clearable style="width: 120px">
           <el-option v-for="d in (board?.dept_summary || [])" :key="d.key" :label="d.label" :value="d.key" />
         </el-select>
-        <el-checkbox v-model="includeSpare" border @change="load">含备机</el-checkbox>
+        <el-checkbox v-model="includeSpare" border @change="load(false)">含备机</el-checkbox>
         <el-button v-if="board?.is_manager" :icon="Setting" @click="openConfig">阈值设置</el-button>
-        <el-button :icon="Refresh" @click="load">刷新</el-button>
+        <el-button :icon="Refresh" @click="load(true)">刷新</el-button>
         <el-button type="primary" :icon="FullScreen" @click="openScreen">投到大屏</el-button>
       </div>
     </div>
@@ -249,7 +337,7 @@ onUnmounted(() => {
       <!-- 深 Navy 表头 -->
       <div class="pl-thead pl-rowgrid">
         <div>项目编号 / 设备</div>
-        <div>7 站工况（下单=总历时 · 其余=各站停留天数）</div>
+        <div>7 站工况（点任意板块查看细分进度 · 下单=总历时）</div>
         <div class="text-right">主卡点</div>
       </div>
 
@@ -277,10 +365,17 @@ onUnmounted(() => {
               v-for="s in it.stages"
               :key="s.key"
               class="pl-st"
-              :class="`st-${s.state}`"
+              :class="[
+                `st-${s.state}`,
+                {
+                  'is-clickable': BREAKDOWN_STAGES.has(s.key),
+                  'is-selected': openId === it.project_id && openTab === s.key,
+                },
+              ]"
               :title="s.key === 'order'
                 ? `销售下单：${s.owner}${it.order_date ? '（' + it.order_date + ' 下单' : '（'}${s.days != null ? '，总历时 ' + s.days.toFixed(1) + ' 天）' : '）'}`
-                : `${s.label}：${s.owner}${s.days != null ? '（已停 ' + s.days.toFixed(1) + ' 天）' : ''}${s.overdue_due_date ? ' · 预计 ' + s.overdue_due_date + ' 已超期' : ''}`"
+                : `${s.label}：${s.owner}${s.days != null ? '（已停 ' + s.days.toFixed(1) + ' 天）' : ''}${s.overdue_due_date ? ' · 预计 ' + s.overdue_due_date + ' 已超期' : ''} · 点击查看细分进度`"
+              @click.stop="clickStage(it.project_id, s.key)"
             >
               <div class="pl-st-nm">{{ s.label }}</div>
               <div class="pl-st-bar"></div>
@@ -301,63 +396,163 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 展开行：卡点说明 / 抛球留痕 / 快捷操作 -->
-        <div v-if="openId === it.project_id" class="pl-detail">
-          <div class="pl-detail-meta">
-            <template v-if="it.level !== 'ok'">
-              <span>
-                <b>{{ it.blocker_label }}</b>（{{ it.blocker_owner }}）已停
-                <b class="num">{{ (it.blocker_days ?? 0).toFixed(1) }} 天</b>
-                <template v-if="it.stages[it.worst_idx]?.threshold_yellow">
-                  · 黄线 {{ it.stages[it.worst_idx].threshold_yellow }}天 / 红线 {{ it.stages[it.worst_idx].threshold_red }}天
-                </template>
-                <template v-if="it.stages[it.worst_idx]?.overdue_due_date">
-                  · 预计完成 {{ it.stages[it.worst_idx].overdue_due_date }} 已超期
-                </template>
+        <!-- 展开行：各板块细分进度条 + 卡点说明 / 抛球留痕 / 快捷操作 -->
+        <div v-if="openId === it.project_id" class="pl-detail" @click.stop>
+          <!-- 顶部卡点摘要 + 快捷操作 -->
+          <div class="pl-detail-top">
+            <div class="pl-detail-meta">
+              <template v-if="it.level !== 'ok'">
+                <span>
+                  <b>{{ it.blocker_label }}</b>（{{ it.blocker_owner }}）已停
+                  <b class="num">{{ (it.blocker_days ?? 0).toFixed(1) }} 天</b>
+                  <template v-if="it.stages[it.worst_idx]?.threshold_yellow">
+                    · 黄线 {{ it.stages[it.worst_idx].threshold_yellow }}天 / 红线 {{ it.stages[it.worst_idx].threshold_red }}天
+                  </template>
+                  <template v-if="it.stages[it.worst_idx]?.overdue_due_date">
+                    · 预计完成 {{ it.stages[it.worst_idx].overdue_due_date }} 已超期
+                  </template>
+                </span>
+              </template>
+              <template v-else>
+                <span>各站均在正常阈值内，可查看下方各板块细分齐套进度。</span>
+              </template>
+            </div>
+
+            <div class="pl-detail-note">
+              <template v-if="it.active_note">
+                <StatusPill
+                  :text="it.active_note.kind === 'upstream' ? '被上游卡住' : '本部门在赶'"
+                  :variant="it.active_note.kind === 'upstream' ? 'info' : 'warn'"
+                />
+                <span class="pl-note-txt">
+                  <template v-if="it.active_note.kind === 'upstream'">
+                    <b>{{ it.active_note.note }}</b>
+                    → 已转告 <b class="tx-bad">{{ it.active_note.upstream_label }}</b>
+                  </template>
+                  <template v-else>
+                    <b v-if="it.active_note.promised_date">承诺 {{ it.active_note.promised_date }} 完成</b>
+                    <span v-if="it.active_note.note"> {{ it.active_note.note }}</span>
+                  </template>
+                  <span class="pl-note-by">（{{ it.active_note.by_name }} {{ it.active_note.created_at }}）</span>
+                </span>
+              </template>
+              <span v-else-if="it.level !== 'ok'" class="pl-note-empty">
+                负责人尚未填写卡点说明，系统每日企微提醒{{ it.level === 'bad' ? '并汇总抄送管理层' : '' }}。
               </span>
-            </template>
-            <template v-else>
-              <span>各站均在正常阈值内，无需处理。</span>
-            </template>
+            </div>
+
+            <div class="pl-detail-ops">
+              <el-button size="small" @click.stop="openNoteDialog(it, 'self')">填完成日</el-button>
+              <el-button size="small" @click.stop="openNoteDialog(it, 'upstream')">被上游卡住</el-button>
+              <el-button
+                v-if="it.level !== 'ok'"
+                size="small"
+                type="warning"
+                plain
+                :loading="urgingId === it.project_id"
+                @click.stop="doUrge(it)"
+              >催办</el-button>
+              <el-button size="small" link type="primary" @click.stop="goProject(it)">
+                {{ canViewDetail ? '项目详单' : '项目目录' }}
+              </el-button>
+            </div>
           </div>
 
-          <div class="pl-detail-note">
-            <template v-if="it.active_note">
-              <StatusPill
-                :text="it.active_note.kind === 'upstream' ? '被上游卡住' : '本部门在赶'"
-                :variant="it.active_note.kind === 'upstream' ? 'info' : 'warn'"
-              />
-              <span class="pl-note-txt">
-                <template v-if="it.active_note.kind === 'upstream'">
-                  <b>{{ it.active_note.note }}</b>
-                  → 已转告 <b class="tx-bad">{{ it.active_note.upstream_label }}</b>
-                </template>
-                <template v-else>
-                  <b v-if="it.active_note.promised_date">承诺 {{ it.active_note.promised_date }} 完成</b>
-                  <span v-if="it.active_note.note"> {{ it.active_note.note }}</span>
-                </template>
-                <span class="pl-note-by">（{{ it.active_note.by_name }} {{ it.active_note.created_at }}）</span>
-              </span>
-            </template>
-            <span v-else-if="it.level !== 'ok'" class="pl-note-empty">
-              负责人尚未填写卡点说明，系统每日企微提醒{{ it.level === 'bad' ? '并汇总抄送管理层' : '' }}。
-            </span>
-          </div>
+          <!-- 板块细分进度区 -->
+          <div class="pl-bd-wrap">
+            <div class="pl-bd-bar">
+              <div class="pl-bd-tabs">
+                <button
+                  type="button"
+                  class="pl-bd-tab"
+                  :class="{ on: openTab === 'all' }"
+                  @click="openTab = 'all'"
+                >全部板块</button>
+                <button
+                  v-for="sec in (breakdownMap[it.project_id]?.sections || [])"
+                  :key="sec.key"
+                  type="button"
+                  class="pl-bd-tab"
+                  :class="{ on: openTab === sec.key }"
+                  @click="openTab = sec.key"
+                >
+                  <span class="pl-bd-dot" :class="`dot-${sec.state}`"></span>
+                  <span>{{ sec.label }}</span>
+                  <span v-if="sec.items.length" class="pl-bd-tab-pct">{{ sec.pct }}%</span>
+                </button>
+              </div>
+              <div class="pl-bd-legend">
+                <span><i class="lg-dot lg-done"></i>已到 / 完成</span>
+                <span><i class="lg-dot lg-prog"></i>已下单 / 进行中</span>
+                <span><i class="lg-dot lg-wait"></i>未开始 / 未下单</span>
+              </div>
+            </div>
 
-          <div class="pl-detail-ops">
-            <el-button size="small" @click.stop="openNoteDialog(it, 'self')">填完成日</el-button>
-            <el-button size="small" @click.stop="openNoteDialog(it, 'upstream')">被上游卡住</el-button>
-            <el-button
-              v-if="it.level !== 'ok'"
-              size="small"
-              type="warning"
-              plain
-              :loading="urgingId === it.project_id"
-              @click.stop="doUrge(it)"
-            >催办</el-button>
-            <el-button size="small" link type="primary" @click.stop="goProject(it)">
-              {{ canViewDetail ? '项目详单' : '项目目录' }}
-            </el-button>
+            <div v-if="breakdownLoading[it.project_id] && !breakdownMap[it.project_id]" class="pl-bd-state">
+              正在加载各板块细分进度…
+            </div>
+            <div v-else-if="breakdownError[it.project_id]" class="pl-bd-state is-err">
+              {{ breakdownError[it.project_id] }}
+              <el-button size="small" link type="primary" @click="ensureBreakdown(it.project_id, true)">重试</el-button>
+            </div>
+            <div
+              v-else-if="breakdownMap[it.project_id]"
+              class="pl-bd-grid"
+              :class="{ 'is-single': openTab !== 'all' }"
+            >
+              <div
+                v-for="sec in visibleSections(it.project_id)"
+                :key="sec.key"
+                class="pl-bd-card"
+                :class="`sec-${sec.state}`"
+              >
+                <div class="pl-bd-card-hd">
+                  <div class="pl-bd-card-l">
+                    <span class="pl-bd-card-ttl">{{ sec.label }}</span>
+                    <StatusPill :text="sectionBadgeText(sec.state)" :variant="sectionBadgeVariant(sec.state)" />
+                    <span class="pl-bd-card-sum">{{ sec.summary }}</span>
+                  </div>
+                  <span class="pl-bd-card-pct">{{ sec.pct }}%</span>
+                </div>
+
+                <div v-if="!sec.items.length" class="pl-bd-empty">暂无细分项</div>
+                <div v-else class="pl-bd-rows">
+                  <div
+                    v-for="row in sec.items"
+                    :key="row.key"
+                    class="pl-bd-row"
+                    :class="`row-${row.state}`"
+                  >
+                    <div class="pl-bd-row-top">
+                      <div class="pl-bd-row-l">
+                        <span class="pl-bd-dot" :class="`dot-${row.state}`"></span>
+                        <span class="pl-bd-row-lbl">{{ row.label }}</span>
+                        <span v-if="row.owner && row.owner !== '—'" class="pl-bd-row-own">{{ row.owner }}</span>
+                      </div>
+                      <span class="pl-bd-row-sum" :class="`tx-st-${row.state}`">{{ row.summary }}</span>
+                    </div>
+
+                    <div class="pl-bd-track">
+                      <span
+                        v-if="row.pct > 0"
+                        class="pl-bd-fill is-done"
+                        :style="{ width: row.pct + '%' }"
+                      ></span>
+                      <span
+                        v-if="row.in_progress_pct > 0"
+                        class="pl-bd-fill"
+                        :class="row.state === 'bad' ? 'is-bad' : (row.state === 'warn' ? 'is-warn' : 'is-prog')"
+                        :style="{ width: row.in_progress_pct + '%' }"
+                      ></span>
+                    </div>
+
+                    <div v-if="row.meta" class="pl-bd-row-meta" :class="`meta-${row.state}`">
+                      {{ row.meta }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </template>
@@ -387,7 +582,7 @@ onUnmounted(() => {
       :item="noteItem"
       :default-stage="noteStage"
       :default-kind="noteKind"
-      @saved="load"
+      @saved="load(true)"
     />
   </div>
 </template>
@@ -545,7 +740,22 @@ onUnmounted(() => {
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 6px;
 }
-.pl-st { min-width: 0; }
+.pl-st {
+  min-width: 0;
+  padding: 4px 5px;
+  margin: -4px -5px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  transition: background .15s, border-color .15s;
+}
+.pl-st.is-clickable:hover {
+  background: rgba(200, 162, 79, .1);
+  border-color: rgba(200, 162, 79, .35);
+}
+.pl-st.is-selected {
+  background: rgba(22, 41, 63, .06);
+  border-color: var(--primary, #c8a24f);
+}
 .pl-st-nm { font-size: 12px; color: #9ca3af; line-height: 1.25; white-space: nowrap; }
 .pl-st-bar { height: 6px; border-radius: 3px; margin: 4px 0 3px; background: #e5e7eb; }
 .pl-st-who {
@@ -575,13 +785,18 @@ onUnmounted(() => {
 .pl-detail {
   background: #fbf8f0;
   border-bottom: 1px solid #efe6cf;
-  padding: 10px 16px;
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.pl-detail-top {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  font-size: 12.5px;
 }
 .pl-detail-meta { color: #4b5563; }
 .pl-detail-meta .num { color: #1f2937; font-variant-numeric: tabular-nums; }
@@ -590,6 +805,200 @@ onUnmounted(() => {
 .pl-note-by { color: #9ca3af; font-size: 12px; }
 .pl-note-empty { color: #9ca3af; }
 .pl-detail-ops { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+
+/* 板块细分进度条 */
+.pl-bd-wrap {
+  border-top: 1px dashed rgba(200, 162, 79, .38);
+  padding-top: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pl-bd-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pl-bd-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.pl-bd-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #e5dfd0;
+  background: #fff;
+  color: #4b5563;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all .15s;
+}
+.pl-bd-tab:hover { border-color: var(--primary, #c8a24f); color: var(--brand-navy, #16293f); }
+.pl-bd-tab.on {
+  background: var(--brand-navy, #16293f);
+  border-color: var(--brand-navy, #16293f);
+  color: #fff;
+  font-weight: 600;
+}
+.pl-bd-tab-pct { font-size: 11px; opacity: .78; font-variant-numeric: tabular-nums; }
+
+.pl-bd-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  color: #6b7280;
+}
+.lg-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  margin-right: 4px;
+  vertical-align: -1px;
+}
+.lg-done { background: #10b981; }
+.lg-prog { background: #3b82f6; }
+.lg-wait { background: #e5e7eb; }
+
+.pl-bd-state {
+  padding: 18px 12px;
+  text-align: center;
+  color: #6b7280;
+  font-size: 12.5px;
+}
+.pl-bd-state.is-err { color: #b91c1c; }
+
+.pl-bd-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.pl-bd-grid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (max-width: 980px) {
+  .pl-bd-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+.pl-bd-card {
+  background: #fff;
+  border: 1px solid #ebe6da;
+  border-radius: 10px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.pl-bd-card.sec-bad { border-color: rgba(239, 68, 68, .35); }
+.pl-bd-card.sec-warn { border-color: rgba(245, 158, 11, .4); }
+.pl-bd-card.sec-idle { background: #fafaf9; }
+
+.pl-bd-card-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid #f3f4f6;
+}
+.pl-bd-card-l {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.pl-bd-card-ttl {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--brand-navy, #16293f);
+}
+.pl-bd-card-sum {
+  font-size: 12px;
+  color: #6b7280;
+}
+.pl-bd-card-pct {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--brand-navy, #16293f);
+  font-variant-numeric: tabular-nums;
+}
+.pl-bd-empty { font-size: 12px; color: #9ca3af; padding: 6px 0; }
+
+.pl-bd-rows { display: flex; flex-direction: column; gap: 9px; }
+.pl-bd-row { display: flex; flex-direction: column; gap: 4px; }
+.pl-bd-row.row-na { opacity: .68; }
+.pl-bd-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.pl-bd-row-l {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.pl-bd-row-lbl { font-weight: 600; color: #1f2937; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pl-bd-row-own {
+  font-size: 11.5px;
+  color: #6b7280;
+  background: #f3f4f6;
+  padding: 0 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+.pl-bd-row-sum {
+  font-size: 12px;
+  color: #4b5563;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.tx-st-done { color: #047857; font-weight: 600; }
+.tx-st-bad { color: #b91c1c; font-weight: 600; }
+.tx-st-warn { color: #b45309; font-weight: 600; }
+.tx-st-na, .tx-st-idle { color: #9ca3af; }
+
+.pl-bd-track {
+  height: 7px;
+  border-radius: 4px;
+  background: #edf0f4;
+  overflow: hidden;
+  display: flex;
+}
+.pl-bd-grid.is-single .pl-bd-track { height: 9px; }
+.pl-bd-fill { height: 100%; transition: width .25s ease; }
+.pl-bd-fill.is-done { background: #10b981; }
+.pl-bd-fill.is-prog { background: #3b82f6; }
+.pl-bd-fill.is-warn { background: #f59e0b; }
+.pl-bd-fill.is-bad { background: #ef4444; }
+
+.pl-bd-row-meta { font-size: 11.5px; color: #6b7280; }
+.pl-bd-row-meta.meta-bad { color: #b91c1c; font-weight: 500; }
+.pl-bd-row-meta.meta-warn { color: #b45309; font-weight: 500; }
+
+.pl-bd-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: #d1d5db;
+}
+.dot-done { background: #10b981; }
+.dot-ok { background: #3b82f6; }
+.dot-warn { background: #f59e0b; }
+.dot-bad { background: #ef4444; }
+.dot-idle, .dot-na { background: #d1d5db; }
 
 /* 阈值设置弹窗 */
 .cfg-hint { font-size: 12.5px; color: #6b7280; margin-bottom: 14px; line-height: 1.5; }
