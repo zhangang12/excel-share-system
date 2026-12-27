@@ -73,6 +73,15 @@ async function loadMembers() { members.value = await projectsApi.listMembers(pid
 
 async function loadDatasheets() {
   datasheets.value = await datasheetsApi.list(pid.value)
+  const reqSheet = typeof route.query.sheet === 'string' ? route.query.sheet.trim() : ''
+  if (reqSheet) {
+    const hit = datasheets.value.find(d => d.name === reqSheet)
+    if (hit) {
+      activeSheetId.value = hit.id
+      activeTab.value = 'data'
+      return
+    }
+  }
   if (datasheets.value.length && !activeSheetId.value) {
     activeSheetId.value = datasheets.value[0].id
   }
@@ -80,6 +89,16 @@ async function loadDatasheets() {
     activeSheetId.value = datasheets.value[0]?.id || null
   }
 }
+
+watch(() => route.query.sheet, (val) => {
+  const reqSheet = typeof val === 'string' ? val.trim() : ''
+  if (!reqSheet || !datasheets.value.length) return
+  const hit = datasheets.value.find(d => d.name === reqSheet)
+  if (hit) {
+    activeSheetId.value = hit.id
+    activeTab.value = 'data'
+  }
+})
 
 // ========== 🆕 v3 M12 部门协作 tab ==========
 const workflow = ref<Workflow | null>(null)

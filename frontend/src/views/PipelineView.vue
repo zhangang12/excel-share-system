@@ -194,6 +194,124 @@ function goProject(it: PipelineItem) {
   else router.push({ name: 'overview' })
 }
 
+// 🆕 #486：细分板块项点击直达对应业务页/清单/分组 tab（按当前账号菜单权限自动路由）
+const PURCHASE_SHEET_NAME: Record<string, string> = {
+  standard: '标准件清单',
+  material: '不锈钢原料下料单',
+  laser: '激光件清单',
+  outsource: '外协加工',
+  elec_po: '电工采购单',
+}
+const PRODUCE_TAB_MAP: Record<string, string> = {
+  sheetmetal: 'sm',
+  sealing: 'seal',
+  assembly: 'asm',
+}
+
+interface LinkTarget {
+  path: string
+  query?: Record<string, string>
+  tip: string
+}
+
+function getBreakdownRowLink(it: PipelineItem, secKey: string, rowKey: string): LinkTarget | null {
+  if (secKey === 'purchase') {
+    const sheetName = PURCHASE_SHEET_NAME[rowKey]
+    if (sheetName) {
+      if (canViewDetail.value) {
+        return { path: `/projects/${it.project_id}`, query: { sheet: sheetName }, tip: `打开项目详单 · ${sheetName}` }
+      }
+      if (auth.hasMenu('purchase_mgmt')) {
+        return { path: '/purchase-mgmt', query: { tab: 'items', code: it.code, source: rowKey }, tip: `打开采购明细 · ${sheetName}` }
+      }
+      return null
+    }
+    if (rowKey === 'loose') {
+      if (auth.hasMenu('purchase_mgmt')) {
+        return { path: '/purchase-mgmt', query: { tab: 'items', code: it.code, source: 'loose' }, tip: '打开采购明细（散单）' }
+      }
+      if (canViewDetail.value) {
+        return { path: `/projects/${it.project_id}`, tip: '打开项目详单' }
+      }
+      return null
+    }
+  }
+  if (secKey === 'produce') {
+    const tab = PRODUCE_TAB_MAP[rowKey]
+    if (auth.hasMenu('produce')) {
+      return { path: '/dept/produce', query: tab ? { tab, code: it.code } : { code: it.code }, tip: '打开生产部工作台' }
+    }
+    if (canViewDetail.value) {
+      return { path: `/projects/${it.project_id}`, query: rowKey === 'sheetmetal' ? { sheet: '钣金装配' } : undefined, tip: '打开项目详单 · 钣金装配' }
+    }
+    return null
+  }
+  if (secKey === 'design') {
+    if (rowKey === 'bom_sheets' && canViewDetail.value) {
+      return { path: `/projects/${it.project_id}`, tip: '打开项目详单（5 张 BOM 清单）' }
+    }
+    if (auth.hasMenu('design')) {
+      return { path: '/dept/design', query: { code: it.code }, tip: '打开设计部工作台' }
+    }
+    if (canViewDetail.value) {
+      return { path: `/projects/${it.project_id}`, tip: '打开项目详单' }
+    }
+    return null
+  }
+  if (secKey === 'electric') {
+    if (auth.hasMenu('electric')) {
+      return { path: '/dept/electric', query: { code: it.code }, tip: '打开电工部工作台' }
+    }
+    if (canViewDetail.value) {
+      return { path: `/projects/${it.project_id}`, query: { sheet: '电工采购单' }, tip: '打开项目详单 · 电工采购单' }
+    }
+    return null
+  }
+  if (secKey === 'quality') {
+    if (auth.hasMenu('quality')) {
+      return { path: '/dept/quality', query: { code: it.code }, tip: '打开质检部' }
+    }
+    if (auth.hasMenu('produce')) {
+      return { path: '/dept/produce', query: { tab: 'asm', code: it.code }, tip: '打开生产部 · 装配组' }
+    }
+    return null
+  }
+  if (secKey === 'ship') {
+    if (auth.hasMenu('logistics')) {
+      return { path: '/logistics', query: { code: it.code }, tip: '打开物流发货部' }
+    }
+    if (canViewDetail.value) {
+      return { path: `/projects/${it.project_id}`, tip: '打开项目详单' }
+    }
+    return null
+  }
+  return null
+}
+
+function goBreakdownRow(it: PipelineItem, secKey: string, rowKey: string) {
+  const target = getBreakdownRowLink(it, secKey, rowKey)
+  if (!target) return
+  router.push({ path: target.path, query: target.query })
+}
+
+function goBreakdownSection(it: PipelineItem, secKey: string) {
+  if (secKey === 'purchase') {
+    if (auth.hasMenu('purchase_mgmt')) {
+      router.push({ path: '/purchase-mgmt', query: { tab: 'items', code: it.code } })
+      return
+    }
+  }
+  const fallbackKey: Record<string, string> = {
+    purchase: 'standard',
+    produce: 'sheetmetal',
+    design: 'sheetpkg',
+    electric: 'mainboard',
+    quality: 'quality_confirm',
+    ship: 'confirm',
+  }
+  goBreakdownRow(it, secKey, fallbackKey[secKey] || '')
+}
+
 function openScreen() {
   router.push({ name: 'pipeline-screen' })
 }
@@ -508,7 +626,11 @@ onUnmounted(() => {
               >
                 <div class="pl-bd-card-hd">
                   <div class="pl-bd-card-l">
-                    <span class="pl-bd-card-ttl">{{ sec.label }}</span>
+                    <span
+                      class="pl-bd-card-ttl is-link"
+                      title="点击跳转对应业务板块"
+                      @click.stop="goBreakdownSection(it, sec.key)"
+                    >{{ sec.label }}<span class="pl-bd-arrow">↗</span></span>
                     <StatusPill :text="sectionBadgeText(sec.state)" :variant="sectionBadgeVariant(sec.state)" />
                     <span class="pl-bd-card-sum">{{ sec.summary }}</span>
                   </div>
@@ -521,7 +643,9 @@ onUnmounted(() => {
                     v-for="row in sec.items"
                     :key="row.key"
                     class="pl-bd-row"
-                    :class="`row-${row.state}`"
+                    :class="[`row-${row.state}`, { 'is-link': !!getBreakdownRowLink(it, sec.key, row.key) }]"
+                    :title="getBreakdownRowLink(it, sec.key, row.key)?.tip || ''"
+                    @click.stop="goBreakdownRow(it, sec.key, row.key)"
                   >
                     <div class="pl-bd-row-top">
                       <div class="pl-bd-row-l">
@@ -529,7 +653,10 @@ onUnmounted(() => {
                         <span class="pl-bd-row-lbl">{{ row.label }}</span>
                         <span v-if="row.owner && row.owner !== '—'" class="pl-bd-row-own">{{ row.owner }}</span>
                       </div>
-                      <span class="pl-bd-row-sum" :class="`tx-st-${row.state}`">{{ row.summary }}</span>
+                      <span class="pl-bd-row-sum" :class="`tx-st-${row.state}`">
+                        {{ row.summary }}
+                        <span v-if="getBreakdownRowLink(it, sec.key, row.key)" class="pl-bd-row-go">↗</span>
+                      </span>
                     </div>
 
                     <div class="pl-bd-track">
@@ -921,6 +1048,16 @@ onUnmounted(() => {
   font-weight: 700;
   color: var(--brand-navy, #16293f);
 }
+.pl-bd-card-ttl.is-link {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  transition: color .15s;
+}
+.pl-bd-card-ttl.is-link:hover { color: var(--link, #9a7220); }
+.pl-bd-arrow { font-size: 11px; opacity: .55; }
+.pl-bd-card-ttl.is-link:hover .pl-bd-arrow { opacity: 1; }
 .pl-bd-card-sum {
   font-size: 12px;
   color: #6b7280;
@@ -933,8 +1070,27 @@ onUnmounted(() => {
 }
 .pl-bd-empty { font-size: 12px; color: #9ca3af; padding: 6px 0; }
 
-.pl-bd-rows { display: flex; flex-direction: column; gap: 9px; }
-.pl-bd-row { display: flex; flex-direction: column; gap: 4px; }
+.pl-bd-rows { display: flex; flex-direction: column; gap: 6px; }
+.pl-bd-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 6px;
+  margin: 0 -6px;
+  border-radius: 6px;
+  transition: background .15s;
+}
+.pl-bd-row.is-link { cursor: pointer; }
+.pl-bd-row.is-link:hover { background: #f8f5ec; }
+.pl-bd-row.is-link:hover .pl-bd-row-lbl { color: var(--link, #9a7220); }
+.pl-bd-row-go {
+  margin-left: 3px;
+  font-size: 11px;
+  opacity: .38;
+  transition: opacity .15s, transform .15s;
+  display: inline-block;
+}
+.pl-bd-row.is-link:hover .pl-bd-row-go { opacity: 1; color: var(--link, #9a7220); transform: translate(1px, -1px); }
 .pl-bd-row.row-na { opacity: .68; }
 .pl-bd-row-top {
   display: flex;

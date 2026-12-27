@@ -116,9 +116,20 @@ const sealWorkerFilter = ref('')
 const smWorkers = computed(() => Array.from(new Set(sheetmetalRows.value.map(r => r.worker_name).filter((n): n is string => !!n))))
 const asmWorkers = computed(() => Array.from(new Set(assemblyRows.value.map(r => r.worker_name).filter((n): n is string => !!n))))
 const sealWorkers = computed(() => Array.from(new Set(sealingRows.value.map(r => r.worker_name).filter((n): n is string => !!n))))
-const smRowsView = computed(() => smWorkerFilter.value ? sheetmetalRows.value.filter(r => (r.worker_name || '') === smWorkerFilter.value) : sheetmetalRows.value)
-const asmRowsView = computed(() => asmWorkerFilter.value ? assemblyRows.value.filter(r => (r.worker_name || '') === asmWorkerFilter.value) : assemblyRows.value)
-const sealRowsView = computed(() => sealWorkerFilter.value ? sealingRows.value.filter(r => (r.worker_name || '') === sealWorkerFilter.value) : sealingRows.value)
+function matchGroupSearch(r: GroupProjectRow) {
+  if (!searchQuery.value) return true
+  const q = searchQuery.value.trim().toLowerCase()
+  return (r.code || '').toLowerCase().includes(q) || (r.name || '').toLowerCase().includes(q)
+}
+const smRowsView = computed(() =>
+  sheetmetalRows.value.filter(r => (!smWorkerFilter.value || (r.worker_name || '') === smWorkerFilter.value) && matchGroupSearch(r))
+)
+const asmRowsView = computed(() =>
+  assemblyRows.value.filter(r => (!asmWorkerFilter.value || (r.worker_name || '') === asmWorkerFilter.value) && matchGroupSearch(r))
+)
+const sealRowsView = computed(() =>
+  sealingRows.value.filter(r => (!sealWorkerFilter.value || (r.worker_name || '') === sealWorkerFilter.value) && matchGroupSearch(r))
+)
 
 const curYear = String(new Date().getFullYear())
 const yearFilter = ref(curYear)
@@ -182,7 +193,10 @@ async function load() {
         if (isSealing.value) tasks.push(produceApi.sealingProjects(yearFilter.value, projStatusFilter.value).then((r) => { sealingRows.value = r }))   // 🆕 反馈#209
       }
       await Promise.all(tasks)
-      if (!activeTab.value) {
+      const qTab = typeof route.query.tab === 'string' ? route.query.tab : ''
+      if (qTab && ['sm', 'asm', 'seal', 'assign', 'track'].includes(qTab)) {
+        activeTab.value = qTab
+      } else if (!activeTab.value) {
         activeTab.value = (isLead.value || isMgr.value) ? 'assign'
           : (isSheetmetal.value ? 'sm' : (isAssembler.value ? 'asm' : 'seal'))
       }
@@ -203,8 +217,13 @@ async function load() {
         if (o.status === 'in_progress') loadSheetStatus(o.project_id)
       }
     }
-    // 负责人(含同时是工人的多角色)默认进「待分派」；纯工人进「待接单」
-    if (!activeTab.value) activeTab.value = (isLead.value || isMgr.value) ? 'assign' : 'pending'
+    // 负责人(含同时是工人的多角色)默认进「待分派」；纯工人进「待接单」；带 ?code= 直跳时默认进「任务跟踪」方便定位
+    const qCode = typeof route.query.code === 'string' ? route.query.code.trim() : ''
+    if (qCode && (isLead.value || isMgr.value)) {
+      activeTab.value = 'track'
+    } else if (!activeTab.value) {
+      activeTab.value = (isLead.value || isMgr.value) ? 'assign' : 'pending'
+    }
   } finally {
     loading.value = false
   }
@@ -616,8 +635,16 @@ function viewOutsourceSheet(row: GroupProjectRow) {
 }
 
 // 反馈#230：封板组不再单列「激光件清单」(工人反馈不要),原查看/编辑激光件清单入口已移除。
-watch(dept, () => { activeTab.value = ''; load() })
-onMounted(load)
+function syncRouteQuery() {
+  const qCode = typeof route.query.code === 'string' ? route.query.code.trim() : ''
+  if (qCode) {
+    searchQuery.value = qCode
+    const ym = qCode.match(/^(\d{4})-/)
+    if (ym && ym[1] && ym[1] !== yearFilter.value) yearFilter.value = ym[1]
+  }
+}
+watch(dept, () => { activeTab.value = ''; syncRouteQuery(); load() })
+onMounted(() => { syncRouteQuery(); load() })
 
 // ---- 工作台搜索 ----
 const searchQuery = ref('')

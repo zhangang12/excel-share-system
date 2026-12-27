@@ -1054,7 +1054,7 @@ _PURCHASABLE_SHEETS = {
     "standard":  ("标准件清单",       "项目",     "规格型号", "数量", "品牌", "订购日期", "到货日期", "仓库签字"),
     "elec_po":   ("电工采购单",       "项目",     "规格型号", "数量", "品牌", "订购日期", "到货日期", "仓库签字"),
     "material":  ("不锈钢原料下料单", "材料类别", "规格型号", "数量", None,   "下单日期", "到料日期", "仓库"),
-    "outsource": ("外协加工",         "名称",     "图纸名称", None,   None,   "发出日期", "到货日期", "仓库"),
+    "outsource": ("外协加工",         "名称",     "图纸名称", "数量", None,   "发出日期", "到货日期", "仓库"),
     "laser":     ("激光件清单",       "名称",     "图纸名称", None,   None,   "发出日期", "到料日期", "仓库"),
 }
 # 回写清单时把所有可能的「下单日期/到货日期/仓库签字」列名都写一遍，只有该表存在的列会生效
@@ -1493,9 +1493,12 @@ async def create_order_from_list(
             # 🆕 预计到货逐行回写清单「预计到货」列（未填则跳过不回写）
             for c in _ALL_EXPECTED_ARRIVAL_COLS:
                 wb[c] = line_ea
+            # 🆕 #484 若来源表「数量」为空（如外协加工老表），下单数量同步回写供仓库收货核对
+            if l.qty is not None:
+                wb["数量"] = int(l.qty) if float(l.qty).is_integer() else l.qty
             # 🆕 #255：采购负责人若已在表格手填，则保留、不被下单人覆盖；下单日期照常回写
             await _writeback_sheet_row(db, l.source_sheet_id, l.source_record_id, wb,
-                                       only_if_empty={"采购负责人"})
+                                       only_if_empty={"采购负责人", "数量"})
     await db.commit()
     r = await db.execute(select(models.PurchaseItem).where(models.PurchaseItem.po_no == po_no)
                          .order_by(models.PurchaseItem.id))
@@ -1574,8 +1577,10 @@ async def append_order_items(
                 wb[c] = (first.delivery_date or today)
             for c in _ALL_EXPECTED_ARRIVAL_COLS:
                 wb[c] = line_ea
+            if ln.qty is not None:
+                wb["数量"] = int(ln.qty) if float(ln.qty).is_integer() else ln.qty
             await _writeback_sheet_row(db, ln.source_sheet_id, ln.source_record_id, wb,
-                                       only_if_empty={"采购负责人"})
+                                       only_if_empty={"采购负责人", "数量"})
     await db.commit()
     await write_audit(db, user=current, action="append_items", target_type="purchase_order",
                       target_id=None, detail=f"{po_no} 追加 {len(lines)} 行零件")

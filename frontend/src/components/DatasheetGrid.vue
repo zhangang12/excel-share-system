@@ -39,8 +39,12 @@ const auth = useAuthStore()
 const myPerms = ref<Record<string, { can_view: boolean; can_edit: boolean }>>({})
 const isAdmin = computed(() => auth.hasRole('admin', 'manager'))
 
-// 分页 + 适应屏幕
-const pageSize = ref(20)
+// 分页 + 适应屏幕（🆕 #484 默认每页 100 条，记住用户切换）
+const _savedPs = Number(localStorage.getItem('pms_datasheet_page_size'))
+const pageSize = ref([10, 20, 50, 100, 200].includes(_savedPs) ? _savedPs : 100)
+watch(pageSize, (v) => {
+  localStorage.setItem('pms_datasheet_page_size', String(v))
+})
 const currentPage = ref(1)
 const fitScreen = ref(localStorage.getItem('pms_datasheet_fit') !== '0')
 function onFitScreenChange(v: boolean) {
@@ -855,7 +859,7 @@ async function addRow() {
         v-model:current-page="currentPage"
         v-model:page-size="pageSize"
         :total="filteredRecords.length"
-        :page-sizes="[10, 20, 50, 100]"
+        :page-sizes="[20, 50, 100, 200]"
         layout="total, sizes, prev, pager, next, jumper"
         background
       />

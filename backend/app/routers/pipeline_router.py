@@ -230,8 +230,37 @@ _PURCHASE_SHEET_DEFS: tuple[tuple[str, str, str, str], ...] = (
     ("outsource", "外协加工",         "外协加工",   "名称"),
     ("elec_po",   "电工采购单",       "电工采购",   "项目"),
 )
+_PURCHASE_SHEET_NAME_TO_KEY: dict[str, str] = {d[1]: d[0] for d in _PURCHASE_SHEET_DEFS}
 _PURCHASE_ORDER_COLS = ("订购日期", "下单日期", "发出日期")
 _PURCHASE_ARRIVAL_COLS = ("到货日期", "到料日期")
+# 纯费用类采购明细（仓库从不收货填到货日），不纳入输送线「缺料在途」红黄灯统计
+_FEE_ONLY_SUFFIXES: tuple[str, ...] = (
+    "激光费", "加工费", "运费", "快递费", "物流费",
+    "切割费", "折弯费", "抛光费", "喷漆费", "表面处理费", "税费", "补差", "差价",
+)
+
+
+def _is_fee_only_po(pi: models.PurchaseItem) -> bool:
+    """是否为纯加工费/激光费/运费等非实物明细（无仓库收货动作）。"""
+    nm = (pi.item_name or "").strip()
+    if not nm:
+        return False
+    return any(nm.endswith(sfx) for sfx in _FEE_ONLY_SUFFIXES)
+
+
+def _format_open_owners(buyer_ids: list[int], uid_name: dict[int, str], fallback: str = "采购部") -> str:
+    """从未到货采购员 ID 列表聚合展示责任人：1 人显姓名，多人按未到项数降序列出（如 李新新(4)、王芹(3)）。"""
+    counts: dict[str, int] = {}
+    for bid in buyer_ids:
+        nm = uid_name.get(bid)
+        if nm:
+            counts[nm] = counts.get(nm, 0) + 1
+    if not counts:
+        return fallback
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    if len(ranked) == 1:
+        return ranked[0][0]
+    return "、".join(f"{nm}({cnt})" for nm, cnt in ranked)
 _DESIGN_BOM_SHEETS: tuple[tuple[str, str], ...] = (
     ("钣金装配", "钣金"),
     ("标准件清单", "标准件"),
@@ -551,7 +580,10 @@ async def build_pipeline_board(
 
         # ---------- 3. 采购 ----------
         design_done = bool(do and do.status == "done")
-        po_open = [x for x in po_items if not (x.arrival_date and str(x.arrival_date).strip())]
+        po_open = [
+            x for x in po_items
+            if not (x.arrival_date and str(x.arrival_date).strip()) and not _is_fee_only_po(x)
+        ]
         if po_items and not po_open:
             s_purchase = StageOut(key="purchase", label="采购", state="done", owner="齐套")
         elif po_open:
@@ -1209,7 +1241,22 @@ async def build_pipeline_breakdown(
     # ==================== 1. 采购细分 ====================
     pi_by_sheet_rec: dict[tuple[int, int], list[models.PurchaseItem]] = {}
     pi_sheet_unlinked: dict[int, list[models.PurchaseItem]] = {}
+    cross_sheet_pis_by_key: dict[str, list[models.PurchaseItem]] = {}
     loose_pos: list[models.PurchaseItem] = []
+
+    # 跨项目并单（source_sheet_id 指向别的项目的 5 张采购清单之一）：按原清单名归回对应板块，不误丢进散单
+    ext_sids = {
+        pi.source_sheet_id for pi in po_items
+        if pi.source_sheet_id and pi.source_sheet_id not in purchase_sheet_ids
+    }
+    ext_sid_to_key: dict[int, str] = {}
+    if ext_sids:
+        for sid, sname in (await db.execute(
+            select(models.Datasheet.id, models.Datasheet.name).where(models.Datasheet.id.in_(list(ext_sids)))
+        )).all():
+            k = _PURCHASE_SHEET_NAME_TO_KEY.get(sname)
+            if k:
+                ext_sid_to_key[sid] = k
 
     for pi in po_items:
         if pi.source_sheet_id and pi.source_sheet_id in purchase_sheet_ids:
@@ -1217,6 +1264,8 @@ async def build_pipeline_breakdown(
                 pi_by_sheet_rec.setdefault((pi.source_sheet_id, pi.source_record_id), []).append(pi)
             else:
                 pi_sheet_unlinked.setdefault(pi.source_sheet_id, []).append(pi)
+        elif pi.source_sheet_id and pi.source_sheet_id in ext_sid_to_key:
+            cross_sheet_pis_by_key.setdefault(ext_sid_to_key[pi.source_sheet_id], []).append(pi)
         else:
             loose_pos.append(pi)
 
@@ -1241,6 +1290,7 @@ async def build_pipeline_breakdown(
         earliest_exp: Optional[date] = None
         earliest_dt: Optional[datetime] = None
         buyer_ids: list[int] = []
+        open_buyer_ids: list[int] = []
         sheet_owner_hint = ""
         valid_ids: set[int] = set()
 
@@ -1267,7 +1317,10 @@ async def build_pipeline_breakdown(
             exp_val = _cell_str(v, name2id, "预计到货")
 
             if pis:
-                is_done = all(bool((pi.arrival_date or "").strip()) for pi in pis)
+                is_done = all(
+                    bool((pi.arrival_date or "").strip()) or _is_fee_only_po(pi)
+                    for pi in pis
+                )
             else:
                 is_done = prog in ("完成", "已完成", "已到货", "已齐") or bool(arr_val)
             if is_done:
@@ -1279,7 +1332,9 @@ async def build_pipeline_breakdown(
                 inprog_cnt += 1
                 row_exp: Optional[date] = None
                 for pi in pis:
-                    if not (pi.arrival_date or "").strip():
+                    if not (pi.arrival_date or "").strip() and not _is_fee_only_po(pi):
+                        if pi.buyer_id:
+                            open_buyer_ids.append(pi.buyer_id)
                         e_d = _parse_date(pi.expected_arrival)
                         if e_d and (row_exp is None or e_d < row_exp):
                             row_exp = e_d
@@ -1303,35 +1358,39 @@ async def build_pipeline_breakdown(
                 if dt and (earliest_dt is None or dt < earliest_dt):
                     earliest_dt = dt
 
+        extra_pis: list[models.PurchaseItem] = list(cross_sheet_pis_by_key.get(key, []))
         if ds:
             valid_rec_ids_by_sid[ds.id] = valid_ids
             # 并入挂在该清单但未命中具体行 ID 的采购明细（防漏算）
-            extra_pis = list(pi_sheet_unlinked.get(ds.id, []))
+            extra_pis.extend(pi_sheet_unlinked.get(ds.id, []))
             for (sid, rid), pis in pi_by_sheet_rec.items():
                 if sid == ds.id and rid not in valid_ids:
                     extra_pis.extend(pis)
-            for pi in extra_pis:
-                if pi.buyer_id and pi.buyer_id not in buyer_ids:
-                    buyer_ids.append(pi.buyer_id)
-                if (pi.arrival_date or "").strip():
-                    done_cnt += 1
-                else:
-                    inprog_cnt += 1
-                    e_d = _parse_date(pi.expected_arrival)
-                    if e_d:
-                        if earliest_exp is None or e_d < earliest_exp:
-                            earliest_exp = e_d
-                        if today_cn > e_d:
-                            overdue_cnt += 1
-                    dt = _parse_ymd_utc(pi.delivery_date) or _ensure_utc(pi.created_at)
-                    if dt and (earliest_dt is None or dt < earliest_dt):
-                        earliest_dt = dt
+        for pi in extra_pis:
+            if pi.buyer_id and pi.buyer_id not in buyer_ids:
+                buyer_ids.append(pi.buyer_id)
+            if (pi.arrival_date or "").strip() or _is_fee_only_po(pi):
+                done_cnt += 1
+            else:
+                inprog_cnt += 1
+                if pi.buyer_id:
+                    open_buyer_ids.append(pi.buyer_id)
+                e_d = _parse_date(pi.expected_arrival)
+                if e_d:
+                    if earliest_exp is None or e_d < earliest_exp:
+                        earliest_exp = e_d
+                    if today_cn > e_d:
+                        overdue_cnt += 1
+                dt = _parse_ymd_utc(pi.delivery_date) or _ensure_utc(pi.created_at)
+                if dt and (earliest_dt is None or dt < earliest_dt):
+                    earliest_dt = dt
 
         total_cnt = done_cnt + inprog_cnt + pending_cnt
         purchase_cat_stats[key] = (done_cnt, inprog_cnt, total_cnt)
 
         owner_name = (
-            next((uid_name[b] for b in buyer_ids if b in uid_name), None)
+            (_format_open_owners(open_buyer_ids, uid_name, "") if open_buyer_ids else "")
+            or next((uid_name[b] for b in buyer_ids if b in uid_name), None)
             or sheet_owner_hint
             or domain_default_owner.get(key)
             or "采购部"
@@ -1394,20 +1453,25 @@ async def build_pipeline_breakdown(
                 due_date=earliest_exp.isoformat() if earliest_exp else None,
             ))
 
-    # 直录散单兜底（未关联 5 张来源清单的 PurchaseItem）
+    # 直录散单兜底（未关联 5 张来源清单的 PurchaseItem，排除激光费/运费等纯费用单；责任人仅从未到货明细取）
     if loose_pos:
-        l_done = sum(1 for x in loose_pos if (x.arrival_date or "").strip())
-        l_open = [x for x in loose_pos if not (x.arrival_date or "").strip()]
+        l_open = [
+            x for x in loose_pos
+            if not (x.arrival_date or "").strip() and not _is_fee_only_po(x)
+        ]
+        l_done = len(loose_pos) - len(l_open)
         l_inprog = len(l_open)
         l_tot = len(loose_pos)
-        l_buyers = [x.buyer_id for x in loose_pos if x.buyer_id]
-        l_owner = next((uid_name[b] for b in l_buyers if b in uid_name), "采购部")
         if l_inprog == 0:
+            l_all_buyers = [x.buyer_id for x in loose_pos if x.buyer_id]
+            l_owner = _format_open_owners(l_all_buyers[:1], uid_name)
             purchase_items_out.append(BreakdownItemOut(
-                key="loose", label="其他采购", owner=l_owner, state="done",
+                key="loose", label="采购明细（散单）", owner=l_owner, state="done",
                 total=l_tot, done=l_done, pct=100, summary=f"齐套 {l_done}/{l_tot}",
             ))
         else:
+            l_open_buyers = [x.buyer_id for x in l_open if x.buyer_id]
+            l_owner = _format_open_owners(l_open_buyers, uid_name)
             pct, in_pct = _calc_pcts(l_done, l_inprog, l_tot)
             l_exps = [_parse_date(x.expected_arrival) for x in l_open if _parse_date(x.expected_arrival)]
             l_exp = min(l_exps) if l_exps else None
@@ -1422,7 +1486,7 @@ async def build_pipeline_breakdown(
             if l_ov > 0:
                 st_state = "bad"
             purchase_items_out.append(BreakdownItemOut(
-                key="loose", label="其他采购", owner=l_owner, state=st_state,
+                key="loose", label="采购明细（散单）", owner=l_owner, state=st_state,
                 total=l_tot, done=l_done, in_progress=l_inprog,
                 pct=pct, in_progress_pct=in_pct,
                 summary=f"已到 {l_done} · 在途 {l_inprog} · 共 {l_tot}",

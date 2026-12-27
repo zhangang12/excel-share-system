@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 🆕 v3 物流发货部：发货看板 + D5 闸门 + 收货信息 + 确认发货回传销售台账
 import { ref, onMounted, reactive, computed } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Van, Edit, Clock, Phone, Location } from '@element-plus/icons-vue'
 import { http } from '@/api'
@@ -44,6 +45,7 @@ interface BoardRow {
   gate_missing: string[]
 }
 
+const route = useRoute()
 const auth = useAuthStore()
 // 🆕 反馈#394（王芹）「增加强制发货的功能」——功能 #367 就做了，**但当时只改了后端**：
 //   `logistics_router` 里 can_force 已含 logistics 角色，前端「强制」按钮却还挂着 v-if="isMgr"，
@@ -70,6 +72,12 @@ function openPack(row: BoardRow) {
 
 const curYear = String(new Date().getFullYear())
 const yearFilter = ref(curYear)
+const keyword = ref(typeof route.query.code === 'string' ? route.query.code.trim() : '')
+const filteredRows = computed(() => {
+  const q = keyword.value.trim().toLowerCase()
+  if (!q) return rows.value
+  return rows.value.filter(r => `${r.code} ${r.name}`.toLowerCase().includes(q))
+})
 const yearOptions = computed(() => { const y = parseInt(curYear); return [y - 1, y, y + 1].map(String) })
 // 🆕 筛选口径：发货状态（未发货 / 已发货 / 空=全部）。默认「未发货」——物流每天要处理的就是这批。
 const shipStatusFilter = ref('未发货')
@@ -239,6 +247,7 @@ async function confirmShip(force = false) {
           <b>发货闸门：已下单任务全部完成才可发（D5）</b>；发货日期自动回传销售台账
         </div>
       </div>
+      <el-input v-model="keyword" placeholder="搜索项目编号/名称" clearable size="large" style="width:180px" />
       <el-select v-model="yearFilter" aria-label="年份" size="large" style="width:116px" @change="load">
         <el-option v-for="y in yearOptions" :key="y" :label="y + '年'" :value="y" />
       </el-select>
@@ -259,7 +268,7 @@ async function confirmShip(force = false) {
     </div>
 
     <el-card shadow="never">
-      <el-table show-overflow-tooltip :data="rows" stripe v-loading="loading" max-height="calc(100vh - 240px)" :scrollbar-always-on="true">
+      <el-table show-overflow-tooltip :data="filteredRows" stripe v-loading="loading" max-height="calc(100vh - 240px)" :scrollbar-always-on="true">
         <!-- 🆕 #385 全流程进度同步到所有带项目编号的部门：物流看到一个编号，
              想知道设计出图没有、仓库备齐没有，不用再挨个 tab 翻 -->
         <el-table-column label="项目" width="150" fixed>

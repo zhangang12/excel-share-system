@@ -56,6 +56,7 @@ SHEET_TEMPLATES: dict[str, list[str]] = {
     '外协加工': [
         '名称',
         '图纸名称',
+        '数量',        # 🆕 #484 仓库收货需核对数量（位于图纸名称与采购负责人之间；旧 Excel 无此列导入时自动留空不错位）
         '采购负责人',
         '供应商',
         '发出日期',
@@ -132,6 +133,8 @@ LEGACY_SHEET_TEMPLATES: dict[str, list[list[str]]] = {
         ['名称', '图纸名称', '采购负责人', '供应商', '发出日期', '到货日期', '进度', '仓库', '备注'],
         # 🆕 加「预计到货」前的形态（含库位）
         ['名称', '图纸名称', '采购负责人', '供应商', '发出日期', '到货日期', '进度', '仓库', '备注', '库位'],
+        # 🆕 #484 加「数量」前的 11 列形态（存量迁移期间不被 cleanup 误清）
+        ['名称', '图纸名称', '采购负责人', '供应商', '发出日期', '到货日期', '进度', '仓库', '备注', '库位', '预计到货'],
     ],
     '不锈钢原料下料单': [
         ['材料类别', '图纸名称', '规格型号', '材质', '数量', '供应商', '采购负责人',
@@ -323,16 +326,31 @@ def map_excel_to_template(
             continue
         valid_idx.append(i)
 
+    # 🆕 #484 兼容旧版「外协加工」Excel（无「数量」列）：若 Excel 表头里不含「数量」，
+    # 跳过模板第 2 列的「数量」（置 None），其余列按旧模板顺位映射，避免整行错位。
+    valid_headers = [str(excel_headers[i] or '').strip() for i in valid_idx]
+    skip_qty_slot = (
+        sheet_name == '外协加工'
+        and '数量' in template
+        and not any('数量' in h for h in valid_headers)
+    )
+    qty_pos = template.index('数量') if skip_qty_slot else -1
+
     # 按位置映射模板字段到 Excel 列
     new_rows: list[list] = []
     for r in excel_rows:
         row = []
+        src_pos = 0
         for j in range(len(template)):
-            if j < len(valid_idx):
-                ex_idx = valid_idx[j]
+            if j == qty_pos:
+                row.append(None)
+                continue
+            if src_pos < len(valid_idx):
+                ex_idx = valid_idx[src_pos]
                 row.append(r[ex_idx] if ex_idx < len(r) else None)
             else:
                 row.append(None)
+            src_pos += 1
         new_rows.append(row)
 
     return list(template), new_rows

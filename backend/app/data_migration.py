@@ -1796,6 +1796,74 @@ async def add_expected_arrival_column_to_purchase_sheets(db: AsyncSession) -> di
     return {"added": added}
 
 
+async def add_qty_column_to_outsource_sheets(db: AsyncSession) -> dict:
+    """🆕 #484（王利利）：给存量项目的「外协加工」表补「数量」列（位于图纸名称与采购负责人之间），
+    并把已关联采购明细(PurchaseItem)里的数量顺手回填到空单元格，方便仓库来货核对数量。
+    幂等：已有「数量」列且列序正确的表跳过。"""
+    from .sheet_templates import SHEET_TEMPLATES
+
+    tpl = SHEET_TEMPLATES["外协加工"]
+    order_map = {nm: idx for idx, nm in enumerate(tpl)}
+    sheets = (await db.execute(
+        select(models.Datasheet).where(models.Datasheet.name == "外协加工")
+    )).scalars().all()
+    added = 0
+    backfilled = 0
+    for ds in sheets:
+        flds = list((await db.execute(
+            select(models.Field).where(models.Field.datasheet_id == ds.id)
+        )).scalars().all())
+        if not flds:
+            continue
+        qty_fld = next((f for f in flds if (f.name or "").strip() == "数量"), None)
+        if qty_fld is None:
+            qty_fld = models.Field(
+                datasheet_id=ds.id, name="数量", type="number", sort_order=order_map.get("数量", 2)
+            )
+            db.add(qty_fld)
+            await db.flush()
+            flds.append(qty_fld)
+            added += 1
+            # 同步按新模板重排 sort_order，让「数量」紧跟「图纸名称」之后
+            for f in flds:
+                nm = (f.name or "").strip()
+                if nm in order_map:
+                    f.sort_order = order_map[nm]
+
+            # 若存量行已有关联采购明细且填了 qty，则回填到「数量」单元格（空值才写）
+            pis = (await db.execute(
+                select(models.PurchaseItem).where(
+                    models.PurchaseItem.source_sheet_id == ds.id,
+                    models.PurchaseItem.source_record_id.isnot(None),
+                    models.PurchaseItem.qty.isnot(None),
+                )
+            )).scalars().all()
+            if pis:
+                qty_by_rec: dict[int, float] = {}
+                for pi in pis:
+                    if pi.source_record_id and pi.qty is not None:
+                        qty_by_rec[pi.source_record_id] = qty_by_rec.get(pi.source_record_id, 0.0) + float(pi.qty)
+                if qty_by_rec:
+                    recs = (await db.execute(
+                        select(models.Record).where(models.Record.id.in_(list(qty_by_rec.keys())))
+                    )).scalars().all()
+                    qkey = str(qty_fld.id)
+                    for rec in recs:
+                        vals = dict(rec.values or {})
+                        if vals.get(qkey) in (None, ""):
+                            qv = qty_by_rec[rec.id]
+                            vals[qkey] = int(qv) if qv.is_integer() else round(qv, 4)
+                            rec.values = vals
+                            backfilled += 1
+    if added or backfilled:
+        await db.commit()
+        log.info(
+            "[add_qty_column_to_outsource_sheets] 为 %d 张「外协加工」表补「数量」列，回填 %d 行采购数量",
+            added, backfilled,
+        )
+    return {"added": added, "backfilled": backfilled}
+
+
 async def fix_elec_po_item_names(db: AsyncSession) -> dict:
     """🆕 #196：修复「电工采购单」'项目'列被写成项目编号的存量行。
 
@@ -2641,6 +2709,10 @@ async def run_all(db: AsyncSession) -> None:
         await add_expected_arrival_column_to_purchase_sheets(db)   # 🆕 存量 5 张采购来源表补「预计到货」列
     except Exception as e:
         log.warning("add_expected_arrival_column_to_purchase_sheets failed: %s", e)
+    try:
+        await add_qty_column_to_outsource_sheets(db)   # 🆕 #484 存量「外协加工」表补「数量」列并回填采购数量
+    except Exception as e:
+        log.warning("add_qty_column_to_outsource_sheets failed: %s", e)
     try:
         await close_legacy_electric_done_orders(db)   # 🆕 #197 止损:卡在旧二步流的电工单置完成
     except Exception as e:

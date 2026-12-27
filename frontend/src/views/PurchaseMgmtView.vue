@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 采购管理（含采购部）：采购部 / 采购明细 / 供应商账目 / 汇总报表
 import { ref, computed, onMounted, onBeforeUnmount, reactive, watch, nextTick } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { Download, Refresh, RefreshLeft, View, Plus, Delete, Printer, Upload, ArrowDown, ArrowLeft, Search, Tickets, EditPen, Setting, Collection, Box, Lock, QuestionFilled } from '@element-plus/icons-vue'
 import { http } from '@/api'
@@ -212,6 +213,8 @@ interface PurchaseKPI { month_amount: number; quarter_amount: number; year_amoun
 interface MonthlyPoint { month: string; amount: number; paid: number }
 interface BuyerRow { buyer_id?: number; buyer_name: string; amount: number; count: number }
 interface TopSupplier { supplier_id: number; supplier_name: string; amount: number; count: number }
+
+const route = useRoute()
 
 // ===== tab =====
 const tab = ref(auth.hasRole('buyer', 'buyer_lead', 'buyer_standard', 'buyer_outsource', 'admin', 'manager') ? 'purchase' : 'items')
@@ -1565,9 +1568,23 @@ const supTrendChart = computed(() => ({
 }))
 
 onMounted(async () => {
+  // 🆕 #486：支持从输送线看板点击跳转（?tab=items&code=2026-083A&source=loose）
+  const qTab = typeof route.query.tab === 'string' ? route.query.tab : ''
+  const qCode = typeof route.query.code === 'string' ? route.query.code.trim() : ''
+  const qSource = typeof route.query.source === 'string' ? route.query.source.trim() : ''
+  if (qCode) filterProjectCode.value = qCode
+  if (qSource) itemSheetType.value = qSource
+  if (qTab && ['purchase', 'items', 'suppliers', 'reports', 'due'].includes(qTab)) {
+    tab.value = qTab
+  } else if (qCode || qSource) {
+    tab.value = 'items'
+  }
+
   await Promise.all([loadSuppliers(), loadCustomFields(), loadMatDict()])
   loadWhLocations()   // 🆕 库位下拉(下单表单用,不阻塞首屏)
-  if (showPurchaseTab.value) {
+  if (tab.value === 'items') {
+    await loadItems()
+  } else if (showPurchaseTab.value) {
     await loadPurchaseRows()
     loadIncomingReqs()   // #167：加载采购申请以显示角标
   } else {

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { Search } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { qualityApi, type QualityTask } from '@/api/quality'
@@ -8,11 +9,12 @@ import { useAuthStore } from '@/stores/auth'
 import PageRefresh from '@/components/PageRefresh.vue'
 import { fmtDateTime } from '@/utils/format'
 
+const route = useRoute()
 const tasks = ref<QualityTask[]>([])
 const loading = ref(false)
 const savingId = ref<number | null>(null)
 const showDone = ref(false)
-const keyword = ref('')
+const keyword = ref(typeof route.query.code === 'string' ? route.query.code.trim() : '')
 const auth = useAuthStore()
 const reportInput = ref<HTMLInputElement>()
 let uploadTaskId: number | null = null

@@ -381,6 +381,97 @@ async def run_suite():
         r_404 = await c.get("/api/pipeline/999999/breakdown", headers=H_mgr)
         chk(r_404.status_code == 404, "不存在的项目返回 404")
 
+        # 10) 🆕 采购散单责任人/跨项目并单/纯费用单 + #485 编号排序 + #484 外协数量迁移与旧Excel导入兼容
+        uid_buy2 = await mk("buy2", "buyer", "李新新")
+        async with SessionLocal() as db:
+            sup_id = (await db.execute(select(models.Supplier.id).limit(1))).scalar_one()
+            # 给 pA 加：1) 王芹已到货散单；2) 李新新未到货散单；3) 王芹黑方管激光费(无到货日)；
+            #         4) 跨项目挂在 pB 的不锈钢原料下料单但 project_code=2026-131A 的采购明细
+            ds_pB_mat = models.Datasheet(project_id=pidB, name="不锈钢原料下料单")
+            db.add(ds_pB_mat)
+            await db.flush()
+            # 把之前 pA 的散单置为已到货（王芹）
+            old_loose = (await db.execute(
+                select(models.PurchaseItem).where(
+                    models.PurchaseItem.project_code == "2026-131A",
+                    models.PurchaseItem.source_sheet_id.is_(None),
+                )
+            )).scalars().all()
+            for x in old_loose:
+                x.arrival_date = "2026-12-20"
+            db.add_all([
+                models.PurchaseItem(
+                    supplier_id=sup_id, project_code="2026-131A", item_name="变频器",
+                    buyer_id=uid_buy2, delivery_date="2026-12-24", expected_arrival="2026-12-26",
+                ),
+                models.PurchaseItem(
+                    supplier_id=sup_id, project_code="2026-131A", item_name="黑方管激光费",
+                    buyer_id=uid_buy, delivery_date="2026-12-23", paid_amount=330, received_amount=330,
+                ),
+                models.PurchaseItem(
+                    supplier_id=sup_id, project_code="2026-131A", item_name="跨项目无缝管",
+                    source_sheet_id=ds_pB_mat.id, buyer_id=uid_buy, delivery_date="2026-12-22",
+                ),
+            ])
+            await db.commit()
+
+        bd2 = (await c.get(f"/api/pipeline/{pidA}/breakdown", headers=H_mgr)).json()
+        po2 = {x["key"]: x for x in next(s for s in bd2["sections"] if s["key"] == "purchase")["items"]}
+        chk(po2["loose"]["label"] == "采购明细（散单）", "散单板块改名为「采购明细（散单）」")
+        chk(po2["loose"]["owner"] == "李新新", f"散单负责人只从未到货明细取=李新新（实际 {po2['loose']['owner']}）")
+        chk(po2["loose"]["in_progress"] == 1, f"纯费用单「黑方管激光费」不计入未到货在途（实际 in_progress={po2['loose']['in_progress']}）")
+        chk(po2["material"]["total"] == 3 and po2["material"]["in_progress"] == 1,
+            f"跨项目不锈钢并单自动归回「不锈钢原料」（实际 {po2['material']}）")
+
+        # #485 编号自然排序
+        from app.routers.sales_router import code_sort_key
+        codes_in = ["2026-备01", "2026-116D", "2026-116-C2", "2026-116A", "2026-116-C1", "2026-116B", "2026-117"]
+        codes_sorted = sorted(codes_in, key=code_sort_key)
+        chk(codes_sorted == ["2026-116A", "2026-116B", "2026-116-C1", "2026-116-C2", "2026-116D", "2026-117", "2026-备01"],
+            f"#485 编号排序支持 2026-116-C1/C2（实际 {codes_sorted}）")
+
+        # #484 外协加工「数量」列：旧 Excel 无数量列不错位 + 新 Excel 含数量列正确映射 + 存量迁移回填
+        from app.sheet_templates import map_excel_to_template
+        from app.data_migration import add_qty_column_to_outsource_sheets
+        hdr_old = ["序号", "名称", "图纸名称", "采购负责人", "供应商", "发出日期", "到货日期", "进度", "仓库", "备注"]
+        f_old, r_old = map_excel_to_template("外协加工", hdr_old, [[1, "外协加工", "J01-轴", "李昌奇", "文枢", "2026-12-01", "", "进行中", "", ""]])
+        chk(f_old[2] == "数量" and r_old[0][2] is None and r_old[0][3] == "李昌奇" and r_old[0][4] == "文枢",
+            f"#484 旧版无数量列外协 Excel 导入零错位（实际 {r_old[0][:6]}）")
+        hdr_new = ["序号", "名称", "图纸名称", "数量", "采购负责人", "供应商", "发出日期", "到货日期", "进度", "仓库", "备注"]
+        f_new, r_new = map_excel_to_template("外协加工", hdr_new, [[1, "外协加工", "J01-轴", 4, "李昌奇", "文枢", "2026-12-01", "", "进行中", "", ""]])
+        chk(r_new[0][2] == 4 and r_new[0][3] == "李昌奇", f"#484 新版含数量列外协 Excel 导入准确（实际 {r_new[0][:5]}）")
+
+        async with SessionLocal() as db:
+            sup_id = (await db.execute(select(models.Supplier.id).limit(1))).scalar_one()
+            ds_out = models.Datasheet(project_id=pidA, name="外协加工")
+            db.add(ds_out)
+            await db.flush()
+            legacy_cols = ["名称", "图纸名称", "采购负责人", "供应商", "发出日期", "到货日期", "进度", "仓库", "备注", "库位", "预计到货"]
+            lf = {}
+            for idx, nm in enumerate(legacy_cols):
+                fld = models.Field(datasheet_id=ds_out.id, name=nm, type="text", sort_order=idx)
+                db.add(fld)
+                lf[nm] = fld
+            await db.flush()
+            rec_o = models.Record(datasheet_id=ds_out.id, values={str(lf["名称"].id): "外协加工", str(lf["图纸名称"].id): "J01-轴"})
+            db.add(rec_o)
+            await db.flush()
+            db.add(models.PurchaseItem(
+                supplier_id=sup_id, project_code="2026-131A", item_name="J01-轴",
+                source_sheet_id=ds_out.id, source_record_id=rec_o.id, qty=6, buyer_id=uid_buy,
+            ))
+            await db.commit()
+            mig_res = await add_qty_column_to_outsource_sheets(db)
+            chk(mig_res["added"] == 1 and mig_res["backfilled"] == 1, f"#484 存量外协表迁移补数量列并回填采购数量（实际 {mig_res}）")
+            flds_after = (await db.execute(
+                select(models.Field).where(models.Field.datasheet_id == ds_out.id).order_by(models.Field.sort_order)
+            )).scalars().all()
+            names_after = [f.name for f in flds_after]
+            chk(names_after[:4] == ["名称", "图纸名称", "数量", "采购负责人"], f"#484 补列后顺序正确（实际 {names_after[:4]}）")
+            qty_f = next(f for f in flds_after if f.name == "数量")
+            rec_after = (await db.execute(select(models.Record).where(models.Record.id == rec_o.id))).scalar_one()
+            chk((rec_after.values or {}).get(str(qty_f.id)) == 6, f"#484 回填数量值=6（实际 {rec_after.values}）")
+
     shutil.rmtree(tmp, ignore_errors=True)
     if FAIL:
         raise AssertionError(f"失败 {len(FAIL)} 项: {FAIL}")
