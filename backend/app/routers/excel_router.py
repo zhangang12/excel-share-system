@@ -20,7 +20,10 @@ from ..deps import (
     get_current_user, require_not_viewer,
     user_can_view_project, user_can_edit_project,
 )
-from ..sheet_templates import SHEET_TEMPLATES, is_known_sheet, map_excel_to_template
+from ..sheet_templates import (
+    SHEET_TEMPLATES, ELEC_PO_SHEET_NAME, ELEC_PO_COLUMNS,
+    is_known_sheet, map_excel_to_template,
+)
 from ..dept_config import BUYER_SHEET_MAP
 from ..notify import push_message
 
@@ -204,6 +207,8 @@ _HEADER_KEYWORDS.update({
     # 旧格式（钣金装配 改名前）列名，兼容老文件
     '钣金/钳工', '钣金发出日期', '钣金完成日期',
     '封板/抛光', '封板发出日期', '封板完成日期',
+    # 电工采购清单常见表头别名
+    '品名', '物料名称', '规格', '型号', '厂家', '单位',
 })
 
 
@@ -482,6 +487,12 @@ async def _rebuild_datasheet_rows(
             skipped_cols.add(ci)
             continue
         ftype = _infer_field_type(col_samples)
+        if ftype == "text" and not any(s not in (None, "") for s in col_samples):
+            nm = (hname or "").strip()
+            if nm == "数量":
+                ftype = "number"
+            elif nm.endswith("日期") or nm == "预计到货":
+                ftype = "date"
         f = models.Field(
             datasheet_id=d.id, name=hname, type=ftype, sort_order=ci,
         )
@@ -640,15 +651,121 @@ async def import_excel(
     )
 
 
+# 🆕 #488 单表导入别名映射：支持多 sheet 文件按目标表名自动定位，以及电工采购单列名对齐
+_SHEET_NAME_ALIASES: dict[str, tuple[str, ...]] = {
+    "外协加工": ("外协加工", "外协外购"),
+    "不锈钢原料下料单": ("不锈钢原料下料单", "原料下料单"),
+}
+
+_ELEC_PO_ALIASES: dict[str, tuple[str, ...]] = {
+    "项目": ("项目", "名称", "品名", "物料名称", "物料名", "元件名称", "元器件名称", "设备名称"),
+    "规格型号": ("规格型号", "型号规格", "规格", "型号", "参数"),
+    "数量": ("数量", "用量", "采购数量", "套数"),
+    "品牌": ("品牌", "厂家", "制造商", "品牌/厂家"),
+    "采购负责人": ("采购负责人", "采购员", "采购"),
+    "订购日期": ("订购日期", "下单日期"),
+    "到货日期": ("到货日期", "到料日期"),
+    "进度": ("进度", "进度100%", "完成度", "状态"),
+    "仓库签字": ("仓库签字", "仓库", "仓库负责人签字", "签字"),
+    "备注": ("备注", "说明", "描述"),
+    "库位": ("库位", "货位"),
+    "预计到货": ("预计到货", "预计到货日期", "预计交期"),
+}
+
+
+def _map_excel_to_elec_po(
+    excel_headers: list[str],
+    excel_rows: list[list[Any]],
+    header_merge_skip_cols: set[int] | None = None,
+) -> tuple[list[str], list[list[Any]]]:
+    """把上传到「电工采购单」的 Excel 对齐到标准 12 列 ELEC_PO_COLUMNS：
+    先按精确列名匹配，再按常见电工清单别名匹配（如 名称/品名/物料名称→项目、型号/规格→规格型号）；
+    若整张表无任何匹配列名则按有效列位置顺序兜底映射，确保不破坏采购/仓库标准列结构。"""
+    skip = set(header_merge_skip_cols or set())
+    valid_idx: list[int] = []
+    for i, h in enumerate(excel_headers):
+        if i in skip:
+            continue
+        nm = str(h or "").strip()
+        if not nm or is_rownum_field_name(nm) or _FALLBACK_HEADER_RE.match(nm):
+            continue
+        valid_idx.append(i)
+
+    used: set[int] = set()
+    col_src: list[Optional[int]] = [None] * len(ELEC_PO_COLUMNS)
+    # 1) 精确匹配
+    for j, target in enumerate(ELEC_PO_COLUMNS):
+        for i in valid_idx:
+            if i not in used and str(excel_headers[i] or "").strip() == target:
+                col_src[j] = i
+                used.add(i)
+                break
+    # 2) 别名匹配
+    for j, target in enumerate(ELEC_PO_COLUMNS):
+        if col_src[j] is not None:
+            continue
+        aliases = _ELEC_PO_ALIASES.get(target, (target,))
+        for i in valid_idx:
+            if i not in used and str(excel_headers[i] or "").strip() in aliases:
+                col_src[j] = i
+                used.add(i)
+                break
+    # 3) 完全未命中时按有效列位置兜底
+    if not any(s is not None for s in col_src):
+        for j, i in enumerate(valid_idx[:len(ELEC_PO_COLUMNS)]):
+            col_src[j] = i
+
+    mapped_rows: list[list[Any]] = []
+    for r in excel_rows:
+        mapped_rows.append([
+            r[src] if src is not None and src < len(r) else None
+            for src in col_src
+        ])
+    return list(ELEC_PO_COLUMNS), mapped_rows
+
+
+async def _snapshot_datasheet_field_perms(
+    db: AsyncSession, did: int,
+) -> dict[str, list[tuple[int, bool, bool]]]:
+    """在清空重建单表前，按列名保存已配置的字段权限，重建后按同名还原。"""
+    res = await db.execute(
+        select(
+            models.Field.name,
+            models.FieldPermission.role_id,
+            models.FieldPermission.can_view,
+            models.FieldPermission.can_edit,
+        )
+        .join(models.FieldPermission, models.FieldPermission.field_id == models.Field.id)
+        .where(models.Field.datasheet_id == did)
+    )
+    by_name: dict[str, list[tuple[int, bool, bool]]] = {}
+    for fname, rid, cv, ce in res.all():
+        by_name.setdefault(fname, []).append((rid, cv, ce))
+    return by_name
+
+
+async def _restore_datasheet_field_perms(
+    db: AsyncSession, did: int, saved: dict[str, list[tuple[int, bool, bool]]],
+) -> None:
+    if not saved:
+        return
+    fres = await db.execute(select(models.Field).where(models.Field.datasheet_id == did))
+    for f in fres.scalars().all():
+        for rid, cv, ce in saved.get(f.name, ()):
+            db.add(models.FieldPermission(
+                field_id=f.id, role_id=rid, can_view=cv, can_edit=ce,
+            ))
+
+
 @router.post("/datasheets/{did}/import-excel", response_model=schemas.Msg)
 async def import_datasheet_excel(
     did: int, file: UploadFile = File(...),
     current: models.User = Depends(require_not_viewer),
     db: AsyncSession = Depends(get_db),
 ):
-    """🆕 2026-07-27 单表导入（设计部五表逐张上传）：取文件第一个 sheet 解析，
-    只替换该 datasheet 的字段和行（id/name/sort_order 保留；header_lines 更新；
-    imported_at=now），项目内其他表不动。模板对齐按目标表名（往哪张表传就按哪张表的模板排）。"""
+    """🆕 单表独立导入（含五张模板表 + 电工采购单 + 自定义表）：
+    若上传的多 sheet 工作簿里包含与目标表同名的工作表，自动匹配该工作表，否则取第 1 个工作表；
+    只替换该 datasheet 的字段和行（id/name/sort_order 及按列名绑定的字段权限保留），项目内其他表不动。"""
     res = await db.execute(select(models.Datasheet).where(models.Datasheet.id == did))
     d = res.scalar_one_or_none()
     if not d:
@@ -663,34 +780,48 @@ async def import_datasheet_excel(
         raise HTTPException(404, "项目不存在")
     if not await user_can_edit_project(db, current, p):
         raise HTTPException(403, "无权导入")
-    suffix = Path(file.filename or "").suffix.lower()
+    safe_name = Path(file.filename or "upload.xlsx").name
+    suffix = Path(safe_name).suffix.lower()
     if suffix not in (".xlsx", ".xlsm", ".xls"):
         raise HTTPException(400, "仅支持 .xlsx/.xlsm/.xls")
     content = await file.read()
-    tmp = Path(tempfile.gettempdir()) / f"_imp_ds{did}_{file.filename}"
+    tmp = Path(tempfile.gettempdir()) / f"_imp_ds{did}_{safe_name}"
     tmp.write_bytes(content)
-
-    sheets_meta, sheet_header_merge_skip = _parse_excel_file(tmp, suffix)
+    try:
+        sheets_meta, sheet_header_merge_skip = _parse_excel_file(tmp, suffix)
+    finally:
+        tmp.unlink(missing_ok=True)
     if not sheets_meta:
         raise HTTPException(400, "Excel 中没有可识别的数据")
-    sname, headers, rows, preamble = sheets_meta[0]
+
+    # 多表文件优先按目标表名（含历史别名）匹配，单表/自定义文件名则回退第 1 个 sheet
+    target_names = _SHEET_NAME_ALIASES.get(d.name, (d.name,))
+    matched = next((m for m in sheets_meta if (m[0] or "").strip() in target_names), None)
+    sname, headers, rows, preamble = matched if matched is not None else sheets_meta[0]
+
     # 模板对齐按目标表名（文件内 sheet 名叫什么都行）
+    skip = sheet_header_merge_skip.get(sname, set())
     if is_known_sheet(d.name):
-        skip = sheet_header_merge_skip.get(sname, set())
         tpl = map_excel_to_template(d.name, headers, rows, header_merge_skip_cols=skip)
         if tpl:
             headers, rows = tpl
+    elif d.name == ELEC_PO_SHEET_NAME:
+        headers, rows = _map_excel_to_elec_po(headers, rows, header_merge_skip_cols=skip)
 
-    # 只替换该表：删旧字段/记录重建；datasheet 本身 id/name/sort_order 不动
+    # 只替换该表：保留按列名配置的字段权限；删旧字段/记录重建；datasheet 本身 id/name/sort_order 不动
+    saved_perms = await _snapshot_datasheet_field_perms(db, did)
     await _clear_datasheet_rows(db, did)
     was_imported = d.imported_at is not None   # 🆕 #337 重导 → 用「更新」口径
     d.header_lines = json.dumps(preamble, ensure_ascii=False) if preamble else None
     d.imported_at = datetime.now(timezone.utc)
     await db.flush()
     n = await _rebuild_datasheet_rows(db, d, headers, rows, current.id)
+    await _restore_datasheet_field_perms(db, did, saved_perms)
     await db.commit()
-    # 🆕 #337 单表导入同样通知——设计部逐张上传是常态，原来这条路径全程静默
+    # 🆕 #337 单表导入同样通知——设计部/电工逐张上传是常态
     await _notify_sheet_import(db, p, [d.name], {d.name} if was_imported else set())
+    if len(sheets_meta) > 1 and matched is not None:
+        return schemas.Msg(message=f"「{d.name}」导入完成（已自动匹配工作表「{sname}」）：{n} 行")
     return schemas.Msg(message=f"「{d.name}」导入完成：{n} 行")
 
 

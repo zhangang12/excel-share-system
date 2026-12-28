@@ -184,6 +184,114 @@ async def main():
         chk(it is not None and it.get("imported") and it.get("imported_at"),
             f"列表返回 imported_at: {it}")
 
+        # ===== 5. #488 多 sheet 工作簿上传到「外协加工」：自动匹配同名 sheet（不误取第 1 张钣金装配）=====
+        from app.sheet_templates import SHEET_TEMPLATES, ELEC_PO_SHEET_NAME, ELEC_PO_COLUMNS
+        async with SessionLocal() as db:
+            wx_ds = models.Datasheet(project_id=pid, name="外协加工", sort_order=2)
+            elec_ds = models.Datasheet(project_id=pid, name=ELEC_PO_SHEET_NAME, sort_order=100)
+            db.add_all([wx_ds, elec_ds])
+            await db.flush()
+            wx_id, elec_id = wx_ds.id, elec_ds.id
+            await db.commit()
+
+        wb_multi = Workbook()
+        ws_m0 = wb_multi.active
+        ws_m0.title = "钣金装配"
+        ws_m0.append(BJ_HEADERS)
+        ws_m0.append(['误取件', 'BAD01', 'Z1', '', '', '', '', '', '', '', '', '', ''])
+        ws_m1 = wb_multi.create_sheet("外协加工")
+        ws_m1.append(['名称', '图纸名称', '数量', '采购负责人', '供应商', '发出日期', '到货日期', '进度'])
+        ws_m1.append(['传动轴', 'DWG-WX-01', 6, '王芹', '精密机加厂', '2026-12-20', '', ''])
+        ws_m1.append(['法兰盘', 'DWG-WX-02', 12, '王芹', '精密机加厂', '2026-12-20', '2026-12-26', '完成'])
+        bio_multi = BytesIO()
+        wb_multi.save(bio_multi)
+
+        r = await c.post(f"/api/datasheets/{wx_id}/import-excel", headers=H,
+                         files={"file": ("整本多表.xlsx", bio_multi.getvalue(), XLSX_MIME)})
+        chk(r.status_code == 200, f"多 sheet 导入外协加工成功: {r.status_code} {r.text[:200]}")
+        chk("自动匹配工作表" in r.json().get("message", "") and "外协加工" in r.json().get("message", ""),
+            f"多 sheet 匹配提示正确: {r.json()}")
+        async with SessionLocal() as db:
+            wx_fields = list((await db.execute(select(models.Field).where(
+                models.Field.datasheet_id == wx_id).order_by(models.Field.sort_order))).scalars().all())
+            chk([f.name for f in wx_fields] == SHEET_TEMPLATES["外协加工"],
+                f"外协加工列与模板一致(含数量): {[f.name for f in wx_fields]}")
+            wx_by_name = {f.name: f for f in wx_fields}
+            wx_recs = list((await db.execute(select(models.Record).where(
+                models.Record.datasheet_id == wx_id).order_by(models.Record.sort_order))).scalars().all())
+            chk(len(wx_recs) == 2, f"外协加工入库 2 行(非钣金装配 1 行): {len(wx_recs)}")
+            chk(wx_recs[0].values.get(str(wx_by_name["名称"].id)) == "传动轴"
+                and wx_recs[0].values.get(str(wx_by_name["数量"].id)) == 6
+                and wx_recs[0].values.get(str(wx_by_name["进度"].id)) == "进行中",
+                f"外协第1行字段值正确: {wx_recs[0].values}")
+            chk(wx_recs[1].values.get(str(wx_by_name["进度"].id)) == "完成",
+                f"外协第2行保留已完成: {wx_recs[1].values}")
+
+        # ===== 6. #488 单表上传到「电工采购单」：别名列对齐到标准 12 列 ELEC_PO_COLUMNS =====
+        wb_elec = Workbook()
+        ws_e = wb_elec.active
+        ws_e.title = "电工物料"
+        ws_e.append(['同辉电工采购清单'])
+        ws_e.append(['序号', '物料名称', '型号', '数量', '厂家', '备注'])
+        ws_e.append([1, '西门子PLC', 'S7-1214C', 2, '西门子', '优先发货'])
+        ws_e.append([2, '交流接触器', 'LC1D25', 8, '施耐德', ''])
+        bio_elec = BytesIO()
+        wb_elec.save(bio_elec)
+
+        r = await c.post(f"/api/datasheets/{elec_id}/import-excel", headers=H,
+                         files={"file": ("电工清单.xlsx", bio_elec.getvalue(), XLSX_MIME)})
+        chk(r.status_code == 200, f"电工采购单导入成功: {r.status_code} {r.text[:200]}")
+        async with SessionLocal() as db:
+            efields = list((await db.execute(select(models.Field).where(
+                models.Field.datasheet_id == elec_id).order_by(models.Field.sort_order))).scalars().all())
+            chk([f.name for f in efields] == ELEC_PO_COLUMNS,
+                f"电工采购单保持标准 12 列: {[f.name for f in efields]}")
+            eby = {f.name: f for f in efields}
+            chk(eby["数量"].type == "number", f"数量列类型 number: {eby['数量'].type}")
+            chk(eby["订购日期"].type == "date" and eby["到货日期"].type == "date" and eby["预计到货"].type == "date",
+                f"空日期列保持 date 类型: {eby['订购日期'].type}/{eby['到货日期'].type}/{eby['预计到货'].type}")
+            erecs = list((await db.execute(select(models.Record).where(
+                models.Record.datasheet_id == elec_id).order_by(models.Record.sort_order))).scalars().all())
+            chk(len(erecs) == 2, f"电工采购单 2 行入库: {len(erecs)}")
+            chk(erecs[0].values.get(str(eby["项目"].id)) == "西门子PLC"
+                and erecs[0].values.get(str(eby["规格型号"].id)) == "S7-1214C"
+                and erecs[0].values.get(str(eby["数量"].id)) == 2
+                and erecs[0].values.get(str(eby["品牌"].id)) == "西门子"
+                and erecs[0].values.get(str(eby["备注"].id)) == "优先发货"
+                and erecs[0].values.get(str(eby["进度"].id)) == "进行中",
+                f"电工第1行映射正确: {erecs[0].values}")
+
+        # ===== 7. #488 单表重导保留按列名配置的 FieldPermission =====
+        buyer_rid = rid["buyer"]
+        async with SessionLocal() as db:
+            std_fields = list((await db.execute(select(models.Field).where(
+                models.Field.datasheet_id == std_id))).scalars().all())
+            f_item = next(f for f in std_fields if f.name == "项目")
+            f_buyer = next(f for f in std_fields if f.name == "采购负责人")
+            db.add_all([
+                models.FieldPermission(field_id=f_item.id, role_id=buyer_rid, can_view=True, can_edit=False),
+                models.FieldPermission(field_id=f_buyer.id, role_id=buyer_rid, can_view=True, can_edit=True),
+            ])
+            await db.commit()
+        r = await c.post(f"/api/datasheets/{std_id}/import-excel", headers=H,
+                         files={"file": ("标准件重导.xlsx", make_single_xlsx(), XLSX_MIME)})
+        chk(r.status_code == 200, f"标准件重导成功: {r.status_code}")
+        async with SessionLocal() as db:
+            std_fields2 = list((await db.execute(select(models.Field).where(
+                models.Field.datasheet_id == std_id))).scalars().all())
+            f_item2 = next(f for f in std_fields2 if f.name == "项目")
+            f_buyer2 = next(f for f in std_fields2 if f.name == "采购负责人")
+            p_item = (await db.execute(select(models.FieldPermission).where(
+                models.FieldPermission.field_id == f_item2.id,
+                models.FieldPermission.role_id == buyer_rid))).scalar_one_or_none()
+            p_buyer = (await db.execute(select(models.FieldPermission).where(
+                models.FieldPermission.field_id == f_buyer2.id,
+                models.FieldPermission.role_id == buyer_rid))).scalar_one_or_none()
+            chk(p_item is not None and p_item.can_view is True and p_item.can_edit is False,
+                f"重导后「项目」字段权限保留: {p_item}")
+            chk(p_buyer is not None and p_buyer.can_view is True and p_buyer.can_edit is True,
+                f"重导后「采购负责人」字段权限保留: {p_buyer}")
+
     await engine.dispose()
     if FAIL:
         print(f"\n{len(FAIL)} 项失败"); sys.exit(1)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
+import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, Setting, FullScreen, Search } from '@element-plus/icons-vue'
 import {
@@ -15,16 +15,18 @@ import StatusPill from '@/components/StatusPill.vue'
 import PipelineStageNoteDialog from '@/components/PipelineStageNoteDialog.vue'
 
 const router = useRouter()
+const route = useRoute()
 const auth = useAuthStore()
 
 const loading = ref(false)
 const board = ref<PipelineBoard | null>(null)
 const keyword = ref('')
 const deptFilter = ref('')
-const includeSpare = ref(false)
+const includeSpare = ref(route.query.spare === '1')
 const levelFilter = ref<'all' | 'mine' | 'bad' | 'warn'>('all')
 const openId = ref<number | null>(null)
 const openTab = ref<string>('all')
+let consumedOpenQuery = false
 
 // 单机板块细分进度缓存（按需懒加载，不拖慢主列表）
 const breakdownMap = ref<Record<number, PipelineBreakdown>>({})
@@ -77,9 +79,18 @@ async function load(clearCache = false) {
       breakdownMap.value = {}
       breakdownError.value = {}
     }
-    if (openId.value === null && res.items.length && res.items[0].level !== 'ok') {
-      openId.value = res.items[0].project_id
-      openTab.value = 'all'
+    // 🆕 #487：进入输送线默认折叠列表（不自动展开）；仅从分项页点「返回输送线」带 ?open=<pid> 返回时恢复展开该行
+    if (!consumedOpenQuery) {
+      consumedOpenQuery = true
+      const qOpen = Number(route.query.open)
+      if (qOpen && res.items.some(x => x.project_id === qOpen)) {
+        openId.value = qOpen
+        const qTab = typeof route.query.tab === 'string' ? route.query.tab : 'all'
+        openTab.value = qTab === 'all' || BREAKDOWN_STAGES.has(qTab) ? qTab : 'all'
+        nextTick(() => {
+          document.querySelector(`[data-pl-pid="${qOpen}"]`)?.scrollIntoView({ block: 'nearest' })
+        })
+      }
     }
     if (openId.value !== null && res.items.some(x => x.project_id === openId.value)) {
       ensureBreakdown(openId.value, clearCache)
@@ -189,8 +200,19 @@ async function doUrge(it: PipelineItem) {
   }
 }
 
+function pipelineReturnQuery(it: PipelineItem): Record<string, string> {
+  const q: Record<string, string> = {
+    from: 'pipeline',
+    pid: String(it.project_id),
+    pcode: it.code,
+  }
+  if (openTab.value && openTab.value !== 'all') q.ptab = openTab.value
+  if (includeSpare.value) q.pspare = '1'
+  return q
+}
+
 function goProject(it: PipelineItem) {
-  if (canViewDetail.value) router.push(`/projects/${it.project_id}`)
+  if (canViewDetail.value) router.push({ path: `/projects/${it.project_id}`, query: pipelineReturnQuery(it) })
   else router.push({ name: 'overview' })
 }
 
@@ -291,13 +313,13 @@ function getBreakdownRowLink(it: PipelineItem, secKey: string, rowKey: string): 
 function goBreakdownRow(it: PipelineItem, secKey: string, rowKey: string) {
   const target = getBreakdownRowLink(it, secKey, rowKey)
   if (!target) return
-  router.push({ path: target.path, query: target.query })
+  router.push({ path: target.path, query: { ...(target.query || {}), ...pipelineReturnQuery(it) } })
 }
 
 function goBreakdownSection(it: PipelineItem, secKey: string) {
   if (secKey === 'purchase') {
     if (auth.hasMenu('purchase_mgmt')) {
-      router.push({ path: '/purchase-mgmt', query: { tab: 'items', code: it.code } })
+      router.push({ path: '/purchase-mgmt', query: { tab: 'items', code: it.code, ...pipelineReturnQuery(it) } })
       return
     }
   }
@@ -468,6 +490,7 @@ onUnmounted(() => {
         <div
           class="pl-row pl-rowgrid"
           :class="{ open: openId === it.project_id, [`lv-${it.level}`]: true }"
+          :data-pl-pid="it.project_id"
           @click="toggleRow(it.project_id)"
         >
           <div class="pl-proj">

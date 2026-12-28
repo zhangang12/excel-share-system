@@ -3,7 +3,7 @@ import { ref, onMounted, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, Plus, Delete, User as UserIcon, Edit, Document, Upload, Download, CopyDocument } from '@element-plus/icons-vue'
-import axios from 'axios'
+import { http } from '@/api'
 import { projectsApi } from '@/api/projects'
 import { datasheetsApi } from '@/api/datasheets'
 import { adminApi } from '@/api/admin'
@@ -71,15 +71,17 @@ function onProjectFieldUpdated(payload: { field: 'name' | 'code'; value: string 
 }
 async function loadMembers() { members.value = await projectsApi.listMembers(pid.value) }
 
-async function loadDatasheets() {
+async function loadDatasheets(preserveActive = false) {
   datasheets.value = await datasheetsApi.list(pid.value)
-  const reqSheet = typeof route.query.sheet === 'string' ? route.query.sheet.trim() : ''
-  if (reqSheet) {
-    const hit = datasheets.value.find(d => d.name === reqSheet)
-    if (hit) {
-      activeSheetId.value = hit.id
-      activeTab.value = 'data'
-      return
+  if (!preserveActive) {
+    const reqSheet = typeof route.query.sheet === 'string' ? route.query.sheet.trim() : ''
+    if (reqSheet) {
+      const hit = datasheets.value.find(d => d.name === reqSheet)
+      if (hit) {
+        activeSheetId.value = hit.id
+        activeTab.value = 'data'
+        return
+      }
     }
   }
   if (datasheets.value.length && !activeSheetId.value) {
@@ -250,14 +252,11 @@ async function onImportFile(ev: Event) {
   importing.value = true
   try {
     const fd = new FormData(); fd.append('file', file)
-    const token = localStorage.getItem('pms_token') || ''
-    const r = await axios.post(`/api/projects/${pid.value}/import-excel`, fd, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    const r = await http.post(`/projects/${pid.value}/import-excel`, fd)
     ElMessage.success(r.data.message || '导入成功')
     await loadDatasheets()
-  } catch (e: any) {
-    ElMessage.error(e.response?.data?.detail || e.message || '导入失败')
+  } catch {
+    // http 拦截器已统一提示后端错误
   } finally {
     importing.value = false
     input.value = ''
@@ -281,6 +280,15 @@ async function exportAll() {
 //   ⚠️ 直接开链接/刷新进来时没有站内上一页（history.state.back 为空），
 //      这时 router.back() 会退出本站，所以要兜底到项目详单。
 function goBack() {
+  // 🆕 #487：从「输送线看板」点进来的项目详单，直接回到输送线并恢复展开原机器
+  if (route.query.from === 'pipeline') {
+    const query: Record<string, string> = {}
+    if (typeof route.query.pid === 'string' && route.query.pid) query.open = route.query.pid
+    if (typeof route.query.ptab === 'string' && route.query.ptab) query.tab = route.query.ptab
+    if (route.query.pspare === '1') query.spare = '1'
+    router.push({ path: '/pipeline', query })
+    return
+  }
   const prev = (window.history.state as { back?: string } | null)?.back
   if (prev) router.back()
   else router.push({ name: 'projects' })
@@ -310,11 +318,13 @@ onMounted(reloadAll)
       <el-tooltip v-if="canClonePerm" content="把其他项目的字段权限配置克隆到当前项目">
         <el-button :icon="CopyDocument" @click="cloneDialogVisible = true">克隆权限</el-button>
       </el-tooltip>
-      <label class="el-button" :class="canEdit ? 'el-button--primary' : ''" v-if="canEdit" style="margin: 0">
-        <el-icon style="margin-right:6px"><Upload /></el-icon>
-        <span>导入 Excel</span>
-        <input type="file" accept=".xlsx,.xlsm,.xls" hidden @change="onImportFile" />
-      </label>
+      <el-tooltip v-if="canEdit" content="整本多表导入（覆盖所有模板表）；只传单张表请用下方表内「导入本表 Excel」">
+        <label class="el-button" :class="canEdit ? 'el-button--primary' : ''" style="margin: 0">
+          <el-icon style="margin-right:6px"><Upload /></el-icon>
+          <span>导入整本 Excel</span>
+          <input type="file" accept=".xlsx,.xlsm,.xls" hidden @change="onImportFile" />
+        </label>
+      </el-tooltip>
       <el-button :icon="Download" @click="exportAll">导出全部</el-button>
       <PageRefresh :load="reloadAll" />
     </div>
@@ -361,6 +371,7 @@ onMounted(reloadAll)
           :project="project"
           @header-updated="onHeaderUpdated"
           @project-field-updated="onProjectFieldUpdated"
+          @imported="loadDatasheets(true)"
         />
         <el-empty v-else description="还没有数据表，请上传 Excel 模版">
         </el-empty>

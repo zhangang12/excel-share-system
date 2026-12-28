@@ -5,7 +5,7 @@ import { useAuthStore } from '@/stores/auth'
 import logoUrl from '@/assets/logo.png'
 import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
 import {
-  Fold, Expand,
+  Fold, Expand, ArrowLeft,
   FolderOpened, User, OfficeBuilding, Document, DataLine,
   Key, SwitchButton, Grid, Lock, Refresh,
   Suitcase, EditPen, Lightning, SetUp, Scissor, ShoppingCart,
@@ -77,6 +77,21 @@ function toggleCollapse() {
 
 const activeKey = computed(() => route.name as string)
 function go(name: string) { router.push({ name }) }
+
+// 🆕 #487：从「输送线看板」点进分项业务页后，顶部显示返回条，一键回到原输送线并恢复展开
+const fromPipeline = computed(() =>
+  route.query.from === 'pipeline' && route.name !== 'pipeline' && route.name !== 'pipeline-screen',
+)
+const pipelineBackCode = computed(() =>
+  typeof route.query.pcode === 'string' ? route.query.pcode : '',
+)
+function backToPipeline() {
+  const query: Record<string, string> = {}
+  if (typeof route.query.pid === 'string' && route.query.pid) query.open = route.query.pid
+  if (typeof route.query.ptab === 'string' && route.query.ptab) query.tab = route.query.ptab
+  if (route.query.pspare === '1') query.spare = '1'
+  router.push({ path: '/pipeline', query })
+}
 
 async function logout() {
   await auth.logout()
@@ -308,6 +323,15 @@ onUnmounted(() => {
 
     <main class="main">
       <PipelineTopBar />
+      <div v-if="fromPipeline" class="pipeline-back-bar">
+        <button type="button" class="pipeline-back-btn" @click="backToPipeline">
+          <el-icon><ArrowLeft /></el-icon>
+          <span>返回输送线看板</span>
+        </button>
+        <span v-if="pipelineBackCode" class="pipeline-back-ctx">
+          当前查看：<b>{{ pipelineBackCode }}</b> 关联分项
+        </span>
+      </div>
       <router-view />
     </main>
 
@@ -524,6 +548,43 @@ nav a.active {
    都被困在内容区里（生产部报表弹窗遮罩只盖半屏就是它干的）。 */
 .main > * { animation: pagefade .18s ease-out; }
 @keyframes pagefade { from { opacity: 0; } to { opacity: 1; } }
+
+/* 🆕 #487：输送线分项跳转后的全局返回条 */
+.pipeline-back-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  margin: 8px 0 14px;
+  background: linear-gradient(90deg, #f3f6fb 0%, #faf8f2 100%);
+  border: 1px solid #d9e1ec;
+  border-left: 3px solid #c8a24f;
+  border-radius: 10px;
+}
+.pipeline-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: none;
+  border-radius: 8px;
+  background: #16293f;
+  color: #f4e2b2;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, transform .1s;
+}
+.pipeline-back-btn:hover { background: #1f3957; color: #fff; }
+.pipeline-back-btn:active { transform: scale(.98); }
+.pipeline-back-ctx {
+  font-size: 13px;
+  color: #4b5563;
+}
+.pipeline-back-ctx b {
+  color: #16293f;
+  font-variant-numeric: tabular-nums;
+}
 
 /* 小屏笔记本 / 平板：压缩主内容区边距，给表格腾空间 */
 @media (max-height: 800px) {

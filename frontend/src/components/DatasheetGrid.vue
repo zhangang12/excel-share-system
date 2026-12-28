@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Setting, Edit, Search, VideoPlay } from '@element-plus/icons-vue'
+import { Plus, Setting, Edit, Search, VideoPlay, Upload } from '@element-plus/icons-vue'
 import { datasheetsApi } from '@/api/datasheets'
 import { permApi } from '@/api/permissions'
 import { http } from '@/api'
@@ -29,6 +29,8 @@ const emit = defineEmits<{
   'header-updated': [{ key: string; value: string | null }]
   // 项目自身字段（name / code 等）被更新
   'project-field-updated': [{ field: 'name' | 'code'; value: string }]
+  // 🆕 #488：本表单独导入 Excel 完成后通知父组件刷新数据表元数据（imported_at 等）
+  'imported': []
 }>()
 
 const keyword = ref("")
@@ -660,13 +662,61 @@ async function addRow() {
   await load()
 }
 
+// 🆕 #488：每张数据表单独上传 Excel（仅覆盖当前表，不影响本项目其他表）
+const sheetImportInput = ref<HTMLInputElement | null>(null)
+const sheetImporting = ref(false)
+function triggerSheetImport() {
+  if (sheetImporting.value) return
+  sheetImportInput.value?.click()
+}
+async function onSheetImportFile(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  try {
+    if (records.value.length > 0) {
+      const ok = await ElMessageBox.confirm(
+        `使用「${file.name}」导入到当前「${props.datasheetName}」？\n\n仅替换本表原有 ${records.value.length} 行数据，本项目其他数据表不受影响。`,
+        `导入「${props.datasheetName}」`,
+        { confirmButtonText: '覆盖本表并导入', cancelButtonText: '取消', type: 'warning' },
+      ).catch(() => false)
+      if (!ok) return
+    }
+    sheetImporting.value = true
+    const fd = new FormData()
+    fd.append('file', file)
+    const { data } = await http.post(`/datasheets/${props.datasheetId}/import-excel`, fd)
+    ElMessage.success(data?.message || `「${props.datasheetName}」导入成功`)
+    await load()
+    emit('imported')
+  } catch {
+    // http 拦截器已统一提示后端错误
+  } finally {
+    sheetImporting.value = false
+    input.value = ''
+  }
+}
+
 // deleteRow 已下线（行删除按钮已从 UI 隐藏）
 </script>
 
 <template>
   <div class="grid-wrap">
     <div class="grid-toolbar">
-<el-button v-if="canEdit" type="primary" :icon="Plus" @click="addRow">添加行</el-button>
+      <el-button v-if="canEdit" type="primary" :icon="Plus" @click="addRow">添加行</el-button>
+      <el-tooltip v-if="canEdit" :content="`单独上传 Excel 覆盖当前「${datasheetName}」，不影响其他表`">
+        <el-button :icon="Upload" :loading="sheetImporting" @click="triggerSheetImport">
+          导入本表 Excel
+        </el-button>
+      </el-tooltip>
+      <input
+        v-if="canEdit"
+        ref="sheetImportInput"
+        type="file"
+        accept=".xlsx,.xlsm,.xls"
+        hidden
+        @change="onSheetImportFile"
+      />
       <el-button v-if="canEdit && hasProgressField" :icon="VideoPlay" @click="fillAllDoing">一键标记进行中</el-button>
 
       <span style="flex: 1"></span>
