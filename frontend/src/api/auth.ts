@@ -33,5 +33,20 @@ export const authApi = {
       })
       .then((r) => r.data),
 
-  logout: () => http.post<{ message: string }>('/auth/logout').then((r) => r.data),
+  logout: (token?: string) =>
+    http.post<{ message: string }>(
+      '/auth/logout',
+      undefined,
+      token ? { headers: { Authorization: `Bearer ${token}` } } : undefined,
+    ).then((r) => r.data),
+
+  // 🆕 个人无操作自动退出时长（分钟；0=关闭，默认 30）
+  getIdleTimeout: () =>
+    http.get<{ idle_logout_minutes: number; default_minutes: number }>('/auth/idle-timeout')
+      .then((r) => r.data),
+
+  setIdleTimeout: (minutes: number) =>
+    http.put<{ idle_logout_minutes: number; default_minutes: number }>('/auth/idle-timeout', {
+      idle_logout_minutes: minutes,
+    }).then((r) => r.data),
 }

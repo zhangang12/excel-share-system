@@ -260,3 +260,65 @@ async def change_password(
 async def logout(_: models.User = Depends(get_current_user)):
     # JWT 无状态，靠客户端清 token 即可
     return schemas.Msg(message="已登出")
+
+
+# ==================== 🆕 无操作自动退出时长（按用户存 user_settings） ====================
+_IDLE_TIMEOUT_KEY = "idle_logout_minutes"
+DEFAULT_IDLE_LOGOUT_MINUTES = 30
+MAX_IDLE_LOGOUT_MINUTES = 480
+
+
+def _parse_idle_minutes(raw: str | None) -> int:
+    if raw is None or raw.strip() == "":
+        return DEFAULT_IDLE_LOGOUT_MINUTES
+    try:
+        v = int(raw.strip())
+    except ValueError:
+        return DEFAULT_IDLE_LOGOUT_MINUTES
+    if v < 0:
+        return 0
+    return min(v, MAX_IDLE_LOGOUT_MINUTES)
+
+
+@router.get("/idle-timeout", response_model=schemas.IdleTimeoutOut)
+async def get_idle_timeout(
+    current: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """读取当前账号的无操作自动退出时长（分钟；0=关闭，未设置默认 30）。"""
+    row = (await db.execute(select(models.UserSetting).where(
+        models.UserSetting.user_id == current.id,
+        models.UserSetting.key == _IDLE_TIMEOUT_KEY,
+    ))).scalar_one_or_none()
+    minutes = _parse_idle_minutes(row.value if row else None)
+    return schemas.IdleTimeoutOut(
+        idle_logout_minutes=minutes,
+        default_minutes=DEFAULT_IDLE_LOGOUT_MINUTES,
+    )
+
+
+@router.put("/idle-timeout", response_model=schemas.IdleTimeoutOut)
+async def set_idle_timeout(
+    data: schemas.IdleTimeoutIn,
+    current: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """保存当前账号的无操作自动退出时长（分钟；0=关闭，1~480=对应分钟数），即时生效并跨端同步。"""
+    row = (await db.execute(select(models.UserSetting).where(
+        models.UserSetting.user_id == current.id,
+        models.UserSetting.key == _IDLE_TIMEOUT_KEY,
+    ))).scalar_one_or_none()
+    val_s = str(data.idle_logout_minutes)
+    if row:
+        row.value = val_s
+    else:
+        db.add(models.UserSetting(
+            user_id=current.id, key=_IDLE_TIMEOUT_KEY, value=val_s,
+        ))
+    await db.commit()
+    detail = "已关闭" if data.idle_logout_minutes == 0 else f"{data.idle_logout_minutes} 分钟"
+    await write_audit(db, user=current, action="set_idle_timeout", detail=detail)
+    return schemas.IdleTimeoutOut(
+        idle_logout_minutes=data.idle_logout_minutes,
+        default_minutes=DEFAULT_IDLE_LOGOUT_MINUTES,
+    )

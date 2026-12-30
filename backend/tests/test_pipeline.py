@@ -472,6 +472,76 @@ async def run_suite():
             rec_after = (await db.execute(select(models.Record).where(models.Record.id == rec_o.id))).scalar_one()
             chk((rec_after.values or {}).get(str(qty_f.id)) == 6, f"#484 回填数量值=6（实际 {rec_after.values}）")
 
+        # #489/#490 详单手动标「完成/到货日期」但关联采购明细未点仓库收货：/board 与 /breakdown 同口径同步为已完成；
+        # 拆单部分到货（仅自动回写「已到货」）则保留在途，直到全到或人工改「完成」
+        async with SessionLocal() as db:
+            sup_id = (await db.execute(select(models.Supplier.id).limit(1))).scalar_one()
+            pSync = models.Project(code="2026-199S", name="同步测试设备", status="进行中")
+            db.add(pSync)
+            await db.flush()
+            pidS = pSync.id
+            db.add(models.DeptOrder(project_id=pidS, dept="design", status="done", worker_id=uid_des))
+            ds_s = models.Datasheet(project_id=pidS, name="外协加工")
+            db.add(ds_s)
+            await db.flush()
+            sf_nm = models.Field(datasheet_id=ds_s.id, name="名称", type="text", sort_order=0)
+            sf_arr = models.Field(datasheet_id=ds_s.id, name="到货日期", type="date", sort_order=1)
+            sf_prog = models.Field(datasheet_id=ds_s.id, name="进度", type="text", sort_order=2)
+            db.add_all([sf_nm, sf_arr, sf_prog])
+            await db.flush()
+            # 行1：手工标「完成」，PI 未收货；行2：手工填到货日期，PI 未收货
+            rs1 = models.Record(datasheet_id=ds_s.id, values={str(sf_nm.id): "轴套A", str(sf_prog.id): "完成"})
+            rs2 = models.Record(datasheet_id=ds_s.id, values={str(sf_nm.id): "法兰B", str(sf_arr.id): "2026-12-23"})
+            db.add_all([rs1, rs2])
+            await db.flush()
+            db.add_all([
+                models.PurchaseItem(
+                    supplier_id=sup_id, project_code="2026-199S", item_name="轴套A",
+                    source_sheet_id=ds_s.id, source_record_id=rs1.id, buyer_id=uid_buy,
+                    delivery_date=(cn_today - timedelta(days=12)).isoformat(),
+                ),
+                models.PurchaseItem(
+                    supplier_id=sup_id, project_code="2026-199S", item_name="法兰B",
+                    source_sheet_id=ds_s.id, source_record_id=rs2.id, buyer_id=uid_buy,
+                    delivery_date=(cn_today - timedelta(days=12)).isoformat(),
+                ),
+            ])
+            await db.commit()
+
+        bd_s = (await c.get(f"/api/pipeline/{pidS}/breakdown", headers=H_mgr)).json()
+        psec_s = next(s for s in bd_s["sections"] if s["key"] == "purchase")
+        out_s = next(x for x in psec_s["items"] if x["key"] == "outsource")
+        chk(out_s["state"] == "done" and out_s["done"] == 2 and out_s["total"] == 2 and out_s["in_progress"] == 0,
+            f"#489/#490 详单标完成/到货日期后 breakdown 同步齐套（实际 {out_s}）")
+        board_s = (await c.get("/api/pipeline/board", headers=H_mgr)).json()
+        item_s = next(x for x in board_s["items"] if x["project_id"] == pidS)
+        st_po_s = next(st for st in item_s["stages"] if st["key"] == "purchase")
+        chk(st_po_s["state"] == "done", f"#489/#490 /board 外层采购站同步齐套（实际 {st_po_s}）")
+
+        # 拆单部分到货（行3：pi1 已到货回写「已到货」，pi2 未到货）→ 不被回写掩盖，仍计在途
+        async with SessionLocal() as db:
+            sup_id = (await db.execute(select(models.Supplier.id).limit(1))).scalar_one()
+            rs3 = models.Record(datasheet_id=ds_s.id, values={str(sf_nm.id): "拆单件C", str(sf_prog.id): "已到货", str(sf_arr.id): "2026-12-24"})
+            db.add(rs3)
+            await db.flush()
+            db.add_all([
+                models.PurchaseItem(
+                    supplier_id=sup_id, project_code="2026-199S", item_name="拆单件C-1",
+                    source_sheet_id=ds_s.id, source_record_id=rs3.id, buyer_id=uid_buy,
+                    delivery_date=(cn_today - timedelta(days=10)).isoformat(), arrival_date="2026-12-24",
+                ),
+                models.PurchaseItem(
+                    supplier_id=sup_id, project_code="2026-199S", item_name="拆单件C-2",
+                    source_sheet_id=ds_s.id, source_record_id=rs3.id, buyer_id=uid_buy,
+                    delivery_date=(cn_today - timedelta(days=10)).isoformat(),
+                ),
+            ])
+            await db.commit()
+        bd_s2 = (await c.get(f"/api/pipeline/{pidS}/breakdown", headers=H_mgr)).json()
+        out_s2 = next(x for x in next(s for s in bd_s2["sections"] if s["key"] == "purchase")["items"] if x["key"] == "outsource")
+        chk(out_s2["done"] == 2 and out_s2["in_progress"] == 1 and out_s2["state"] != "done",
+            f"#489/#490 拆单部分到货不因自动回写已到货而误判齐套（实际 {out_s2}）")
+
     shutil.rmtree(tmp, ignore_errors=True)
     if FAIL:
         raise AssertionError(f"失败 {len(FAIL)} 项: {FAIL}")

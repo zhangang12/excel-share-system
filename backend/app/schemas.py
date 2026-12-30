@@ -836,6 +836,16 @@ class ChangePasswordIn(BaseModel):
     new_password: str = Field(min_length=6, max_length=128)
 
 
+class IdleTimeoutOut(BaseModel):
+    idle_logout_minutes: int
+    default_minutes: int = 30
+
+
+class IdleTimeoutIn(BaseModel):
+    # 0 表示关闭无操作自动退出；1~480 分钟（最长 8 小时）
+    idle_logout_minutes: int = Field(..., ge=0, le=480)
+
+
 # ---------- 项目 ----------
 class ProjectCreate(BaseModel):
     code: str = Field(min_length=1, max_length=64)

@@ -5,7 +5,7 @@ import { useAuthStore } from '@/stores/auth'
 import logoUrl from '@/assets/logo.png'
 import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
 import {
-  Fold, Expand, ArrowLeft,
+  Fold, Expand, ArrowLeft, Timer,
   FolderOpened, User, OfficeBuilding, Document, DataLine,
   Key, SwitchButton, Grid, Lock, Refresh,
   Suitcase, EditPen, Lightning, SetUp, Scissor, ShoppingCart,
@@ -17,6 +17,7 @@ import { userFeedbackApi } from '@/api/userFeedback'
 import HelperFloating from '@/components/HelperFloating.vue'
 import ManagementTodoFloating from '@/components/ManagementTodoFloating.vue'
 import PipelineTopBar from '@/components/PipelineTopBar.vue'
+import { useIdleLogout, clearIdleLogoutNotice } from '@/composables/useIdleLogout'
 
 const router = useRouter()
 const route = useRoute()
@@ -94,6 +95,7 @@ function backToPipeline() {
 }
 
 async function logout() {
+  clearIdleLogoutNotice()
   await auth.logout()
   router.push('/login')
 }
@@ -108,6 +110,51 @@ const initials = computed(() => {
 const changePwdVisible = ref(false)
 const pwdForm = ref({ old: '', new1: '', new2: '' })
 const pwdLoading = ref(false)
+
+// 🆕 无操作自动退出（按个人配置，默认 30 分钟，退出前 60 秒倒计时提醒）
+const {
+  idleMinutes,
+  warningVisible: idleWarnVisible,
+  remainingSeconds: idleWarnRemain,
+  warnTotalSeconds: idleWarnTotal,
+  savingTimeout: idleSaving,
+  keepAlive: keepIdleAlive,
+  logoutNow: idleLogoutNow,
+  saveIdleTimeout,
+} = useIdleLogout()
+
+const IDLE_PRESETS = [
+  { label: '15 分钟', value: 15 },
+  { label: '30 分钟（默认）', value: 30 },
+  { label: '60 分钟', value: 60 },
+  { label: '120 分钟', value: 120 },
+  { label: '240 分钟', value: 240 },
+]
+const idleDialogVisible = ref(false)
+const idleFormEnabled = ref(true)
+const idleFormMinutes = ref(30)
+
+const idleTooltip = computed(() =>
+  idleMinutes.value > 0
+    ? `无操作自动退出：${idleMinutes.value} 分钟（点击设置）`
+    : '无操作自动退出：已关闭（点击设置）',
+)
+const idleWarnPct = computed(() => {
+  const total = Math.max(1, idleWarnTotal.value)
+  return Math.max(0, Math.min(100, Math.round((idleWarnRemain.value / total) * 100)))
+})
+
+function openIdleSettings() {
+  idleFormEnabled.value = idleMinutes.value > 0
+  idleFormMinutes.value = idleMinutes.value > 0 ? idleMinutes.value : 30
+  idleDialogVisible.value = true
+}
+
+async function submitIdleSettings() {
+  const target = idleFormEnabled.value ? Math.max(1, Math.min(480, Math.round(idleFormMinutes.value || 30))) : 0
+  const ok = await saveIdleTimeout(target)
+  if (ok) idleDialogVisible.value = false
+}
 
 // 🆕 桌面端：主动检查更新（浏览器端 pmsDesktop 为 undefined，按钮不渲染）
 const desktop = window.pmsDesktop
@@ -307,6 +354,16 @@ onUnmounted(() => {
               <el-icon><FolderOpened /></el-icon>
             </button>
           </el-tooltip>
+          <el-tooltip :content="idleTooltip" placement="top">
+            <button
+              class="icon-btn"
+              :class="{ active: idleMinutes > 0 }"
+              aria-label="自动退出设置"
+              @click="openIdleSettings"
+            >
+              <el-icon><Timer /></el-icon>
+            </button>
+          </el-tooltip>
           <el-tooltip content="修改密码" placement="top">
             <button class="icon-btn" @click="changePwdVisible = true">
               <el-icon><Key /></el-icon>
@@ -354,6 +411,96 @@ onUnmounted(() => {
       <template #footer>
         <el-button @click="changePwdVisible = false" :disabled="auth.mustChangePassword">取消</el-button>
         <el-button type="primary" :loading="pwdLoading" @click="submitChangePwd">确定</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 🆕 无操作自动退出时长设置（按当前账号保存，跨设备同步） -->
+    <el-dialog
+      v-model="idleDialogVisible"
+      title="无操作自动退出设置"
+      width="460px"
+      append-to-body
+    >
+      <div class="idle-cfg">
+        <div class="idle-cfg-row">
+          <div>
+            <div class="idle-cfg-label">开启无操作自动退出</div>
+            <div class="idle-cfg-sub">长时间离开电脑未操作时自动安全退出登录</div>
+          </div>
+          <el-switch v-model="idleFormEnabled" />
+        </div>
+
+        <template v-if="idleFormEnabled">
+          <div class="idle-cfg-sec">
+            <div class="idle-cfg-label">快捷选择</div>
+            <div class="idle-presets">
+              <button
+                v-for="p in IDLE_PRESETS"
+                :key="p.value"
+                type="button"
+                class="idle-preset-btn"
+                :class="{ on: idleFormMinutes === p.value }"
+                @click="idleFormMinutes = p.value"
+              >
+                {{ p.label }}
+              </button>
+            </div>
+          </div>
+
+          <div class="idle-cfg-sec">
+            <div class="idle-cfg-label">自定义时长（1 ~ 480 分钟）</div>
+            <div class="idle-custom-row">
+              <el-input-number
+                v-model="idleFormMinutes"
+                :min="1"
+                :max="480"
+                :step="5"
+                controls-position="right"
+              />
+              <span class="idle-unit">分钟无操作后自动退出</span>
+            </div>
+          </div>
+        </template>
+
+        <div class="idle-cfg-note">
+          • 仅对电脑网页端与桌面客户端生效（自动豁免车间大屏与手机端）。<br />
+          • 到达设定时长前 {{ Math.min(60, Math.floor(((idleFormEnabled ? idleFormMinutes : 30) * 60) / 2)) }} 秒会弹窗倒计时提醒，移动鼠标或点「继续使用」即取消。<br />
+          • 设置随当前账号保存，更换电脑或浏览器登录同样生效。
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="idleDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="idleSaving" @click="submitIdleSettings">保存设置</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 🆕 自动退出前 60 秒倒计时提醒 -->
+    <el-dialog
+      v-model="idleWarnVisible"
+      title="即将自动退出登录"
+      width="420px"
+      class="idle-logout-dialog"
+      append-to-body
+      :close-on-click-modal="false"
+      :close-on-press-escape="false"
+      :show-close="false"
+    >
+      <div class="idle-warn-body">
+        <div class="idle-warn-count">
+          <span class="idle-warn-num">{{ idleWarnRemain }}</span>
+          <span class="idle-warn-sec">秒</span>
+        </div>
+        <div class="idle-warn-msg">
+          您已长时间未操作（设定 <b>{{ idleMinutes }} 分钟</b>），系统将在倒计时结束后自动安全退出。
+        </div>
+        <div class="idle-warn-bar">
+          <span class="idle-warn-bar-fill" :style="{ width: idleWarnPct + '%' }"></span>
+        </div>
+        <div class="idle-warn-tip">在页面移动鼠标、按键或点击「继续使用」即可取消退出</div>
+      </div>
+      <template #footer>
+        <el-button @click="idleLogoutNow('manual')">立即退出</el-button>
+        <el-button type="primary" @click="keepIdleAlive(true)">继续使用</el-button>
       </template>
     </el-dialog>
 
@@ -529,6 +676,7 @@ nav a.active {
 }
 .footer-actions.collapsed .icon-btn { flex: none; width: 100%; }
 .icon-btn:hover { background: var(--sidebar-bg-hover); color: white; }
+.icon-btn.active { color: #f0d99a; border-color: rgba(200,162,79,.28); }
 .icon-btn.danger:hover { background: rgba(239,68,68,.2); color: #f87171; }
 
 /* Main */
@@ -585,6 +733,56 @@ nav a.active {
   color: #16293f;
   font-variant-numeric: tabular-nums;
 }
+
+/* 🆕 无操作自动退出设置 & 倒计时提醒弹窗 */
+.idle-cfg { display: flex; flex-direction: column; gap: 16px; }
+.idle-cfg-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 14px; border-radius: 10px;
+  background: #f8fafc; border: 1px solid #e5e7eb;
+}
+.idle-cfg-sec { display: flex; flex-direction: column; gap: 8px; }
+.idle-cfg-label { font-size: 13.5px; font-weight: 600; color: #16293f; }
+.idle-cfg-sub { font-size: 12px; color: #6b7280; margin-top: 2px; }
+.idle-presets { display: flex; flex-wrap: wrap; gap: 8px; }
+.idle-preset-btn {
+  padding: 6px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500;
+  border: 1px solid #d1d5db; background: #fff; color: #374151;
+  cursor: pointer; transition: all .15s;
+}
+.idle-preset-btn:hover { border-color: #c8a24f; color: #16293f; }
+.idle-preset-btn.on {
+  background: #16293f; border-color: #16293f; color: #f4e2b2; font-weight: 600;
+}
+.idle-custom-row { display: flex; align-items: center; gap: 10px; }
+.idle-unit { font-size: 13px; color: #4b5563; }
+.idle-cfg-note {
+  font-size: 12px; line-height: 1.75; color: #6b7280;
+  padding: 10px 12px; border-radius: 8px;
+  background: #faf8f2; border: 1px solid #ece3cc;
+}
+
+.idle-warn-body { text-align: center; padding: 6px 4px 2px; }
+.idle-warn-count {
+  display: inline-flex; align-items: baseline; justify-content: center; gap: 4px;
+  min-width: 96px; padding: 10px 20px; margin-bottom: 14px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #16293f 0%, #203b5a 100%);
+  color: #f4e2b2;
+  font-variant-numeric: tabular-nums;
+}
+.idle-warn-num { font-size: 36px; font-weight: 700; line-height: 1; }
+.idle-warn-sec { font-size: 14px; font-weight: 500; opacity: .85; }
+.idle-warn-msg { font-size: 14px; line-height: 1.65; color: #1f2937; margin-bottom: 14px; }
+.idle-warn-bar {
+  height: 6px; border-radius: 999px; background: #e5e7eb; overflow: hidden; margin-bottom: 10px;
+}
+.idle-warn-bar-fill {
+  display: block; height: 100%; border-radius: 999px;
+  background: linear-gradient(90deg, #c8a24f, #d97706);
+  transition: width .35s linear;
+}
+.idle-warn-tip { font-size: 12.5px; color: #6b7280; }
 
 /* 小屏笔记本 / 平板：压缩主内容区边距，给表格腾空间 */
 @media (max-height: 800px) {

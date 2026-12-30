@@ -261,6 +261,101 @@ def _format_open_owners(buyer_ids: list[int], uid_name: dict[int, str], fallback
     if len(ranked) == 1:
         return ranked[0][0]
     return "、".join(f"{nm}({cnt})" for nm, cnt in ranked)
+def _cell_str(values: Optional[dict], name2id: dict[str, str], col: str) -> str:
+    fid = name2id.get(col)
+    if not fid or not values:
+        return ""
+    v = values.get(fid)
+    if v is None:
+        return ""
+    if isinstance(v, list):
+        return "、".join(str(x).strip() for x in v if str(x).strip())
+    return str(v).strip()
+
+
+def _first_cell(values: Optional[dict], name2id: dict[str, str], cols: tuple[str, ...]) -> str:
+    for c in cols:
+        s = _cell_str(values, name2id, c)
+        if s:
+            return s
+    return ""
+
+
+# 🆕 #489/#490：详单行手动标「完成/已到货」或填了到货日期时，与关联采购明细同步口径（/board 与 /breakdown 同源）：
+# - 若关联采购明细一条都未走仓库收货（全空 arrival_date，如从备机/库存领用或在详单手工登记到货），
+#   详单行的「完成/已完成/已到货/已齐」或非空「到货日期/到料日期」视为已齐套；
+# - 若同一行拆成多条采购明细且已有部分走仓库收货（收货自动回写了「已到货」+到货日），
+#   则不因那条自动回写掩盖其余未到货明细，除非人工明确改成「完成/已完成/已齐」。
+_SHEET_DONE_PROGS = {"完成", "已完成", "已到货", "已齐"}
+_SHEET_MANUAL_DONE_PROGS = {"完成", "已完成", "已齐"}
+
+
+def _sheet_row_is_done(
+    values: Optional[dict],
+    name2id: dict[str, str],
+    *,
+    has_partial_arrived_po: bool = False,
+) -> bool:
+    prog = _cell_str(values, name2id, "进度")
+    if has_partial_arrived_po:
+        return prog in _SHEET_MANUAL_DONE_PROGS
+    arr_val = _first_cell(values, name2id, _PURCHASE_ARRIVAL_COLS)
+    return prog in _SHEET_DONE_PROGS or bool(arr_val)
+
+
+async def _load_sheet_done_rec_ids(
+    db: AsyncSession,
+    po_items: list[models.PurchaseItem],
+) -> set[int]:
+    """批量检查未到货采购明细对应的详单行，返回已在详单标完成/已到货的 source_record_id 集合（无 N+1）。"""
+    by_rec: dict[int, list[models.PurchaseItem]] = {}
+    for pi in po_items:
+        if pi.source_record_id:
+            by_rec.setdefault(pi.source_record_id, []).append(pi)
+    need_rids: list[int] = []
+    partial_arrived: dict[int, bool] = {}
+    for rid, pis in by_rec.items():
+        has_open = any(
+            not (x.arrival_date and str(x.arrival_date).strip()) and not _is_fee_only_po(x)
+            for x in pis
+        )
+        if not has_open:
+            continue
+        need_rids.append(rid)
+        partial_arrived[rid] = any(
+            bool(x.arrival_date and str(x.arrival_date).strip())
+            for x in pis
+        )
+    if not need_rids:
+        return set()
+
+    recs = list((await db.execute(
+        select(models.Record).where(models.Record.id.in_(need_rids))
+    )).scalars().all())
+    if not recs:
+        return set()
+    sids = list({r.datasheet_id for r in recs})
+    watch_cols = ("进度",) + _PURCHASE_ARRIVAL_COLS
+    fmap: dict[int, dict[str, str]] = {}
+    for f in (await db.execute(
+        select(models.Field).where(
+            models.Field.datasheet_id.in_(sids),
+            models.Field.name.in_(watch_cols),
+        )
+    )).scalars().all():
+        fmap.setdefault(f.datasheet_id, {})[(f.name or "").strip()] = str(f.id)
+
+    done_rids: set[int] = set()
+    for r in recs:
+        if _sheet_row_is_done(
+            r.values or {},
+            fmap.get(r.datasheet_id, {}),
+            has_partial_arrived_po=partial_arrived.get(r.id, False),
+        ):
+            done_rids.add(r.id)
+    return done_rids
+
+
 _DESIGN_BOM_SHEETS: tuple[tuple[str, str], ...] = (
     ("钣金装配", "钣金"),
     ("标准件清单", "标准件"),
@@ -463,6 +558,8 @@ async def build_pipeline_board(
         )).scalars().all():
             if pi.project_code:
                 po_by_code.setdefault(pi.project_code, []).append(pi)
+    all_board_pos = [pi for lst in po_by_code.values() for pi in lst]
+    sheet_done_rec_ids = await _load_sheet_done_rec_ids(db, all_board_pos)
 
     pushed_drawing_at: dict[int, datetime] = {}
     for att in (await db.execute(
@@ -582,7 +679,9 @@ async def build_pipeline_board(
         design_done = bool(do and do.status == "done")
         po_open = [
             x for x in po_items
-            if not (x.arrival_date and str(x.arrival_date).strip()) and not _is_fee_only_po(x)
+            if not (x.arrival_date and str(x.arrival_date).strip())
+            and not _is_fee_only_po(x)
+            and not (x.source_record_id and x.source_record_id in sheet_done_rec_ids)
         ]
         if po_items and not po_open:
             s_purchase = StageOut(key="purchase", label="采购", state="done", owner="齐套")
@@ -1080,26 +1179,6 @@ async def update_pipeline_config(
 
 
 # ==================== 🆕 单台机器板块细分进度（按需懒加载） ====================
-def _cell_str(values: Optional[dict], name2id: dict[str, str], col: str) -> str:
-    fid = name2id.get(col)
-    if not fid or not values:
-        return ""
-    v = values.get(fid)
-    if v is None:
-        return ""
-    if isinstance(v, list):
-        return "、".join(str(x).strip() for x in v if str(x).strip())
-    return str(v).strip()
-
-
-def _first_cell(values: Optional[dict], name2id: dict[str, str], cols: tuple[str, ...]) -> str:
-    for c in cols:
-        s = _cell_str(values, name2id, c)
-        if s:
-            return s
-    return ""
-
-
 def _calc_pcts(done: int, in_progress: int, total: int) -> tuple[int, int]:
     if total <= 0:
         return 0, 0
@@ -1273,6 +1352,8 @@ async def build_pipeline_breakdown(
         a.biz_id == eo.id and a.biz_type == "order_start_output" and a.kind == "plist"
         for a in order_atts
     ))
+    ext_cross_pos = [pi for lst in cross_sheet_pis_by_key.values() for pi in lst]
+    ext_sheet_done_rids = await _load_sheet_done_rec_ids(db, ext_cross_pos)
 
     purchase_items_out: list[BreakdownItemOut] = []
     purchase_cat_stats: dict[str, tuple[int, int, int]] = {}  # key -> (done, in_progress, total)
@@ -1311,18 +1392,21 @@ async def build_pipeline_breakdown(
                 if pi.buyer_id and pi.buyer_id not in buyer_ids:
                     buyer_ids.append(pi.buyer_id)
 
-            prog = _cell_str(v, name2id, "进度")
-            arr_val = _first_cell(v, name2id, _PURCHASE_ARRIVAL_COLS)
             ord_val = _first_cell(v, name2id, _PURCHASE_ORDER_COLS)
             exp_val = _cell_str(v, name2id, "预计到货")
 
             if pis:
-                is_done = all(
+                all_po_done = all(
                     bool((pi.arrival_date or "").strip()) or _is_fee_only_po(pi)
                     for pi in pis
                 )
+                if all_po_done:
+                    is_done = True
+                else:
+                    has_partial = any(bool((pi.arrival_date or "").strip()) for pi in pis)
+                    is_done = _sheet_row_is_done(v, name2id, has_partial_arrived_po=has_partial)
             else:
-                is_done = prog in ("完成", "已完成", "已到货", "已齐") or bool(arr_val)
+                is_done = _sheet_row_is_done(v, name2id)
             if is_done:
                 done_cnt += 1
                 continue
@@ -1369,7 +1453,11 @@ async def build_pipeline_breakdown(
         for pi in extra_pis:
             if pi.buyer_id and pi.buyer_id not in buyer_ids:
                 buyer_ids.append(pi.buyer_id)
-            if (pi.arrival_date or "").strip() or _is_fee_only_po(pi):
+            if (
+                (pi.arrival_date or "").strip()
+                or _is_fee_only_po(pi)
+                or (pi.source_record_id and pi.source_record_id in ext_sheet_done_rids)
+            ):
                 done_cnt += 1
             else:
                 inprog_cnt += 1

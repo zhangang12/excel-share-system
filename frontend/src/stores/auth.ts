@@ -93,6 +93,8 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = resp.user
     localStorage.setItem('pms_token', resp.access_token)
     lsSetJson('pms_user', resp.user)
+    localStorage.setItem('pms_last_active_at', String(Date.now()))
+    localStorage.removeItem('pms_idle_logout_notice')
     menus.value = null  // 🆕 切换账号清菜单缓存，登录后重新拉取
     localStorage.removeItem('pms_menus')
     await fetchMenus()
@@ -120,7 +122,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   function logout() {
-    try { authApi.logout() } catch { /* ignore */ }
+    const oldToken = token.value || localStorage.getItem('pms_token') || ''
     token.value = ''
     user.value = null
     menus.value = null
@@ -128,6 +130,10 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.removeItem('pms_user')
     localStorage.removeItem('pms_menus')
     localStorage.removeItem('pms_can_view_detail')
+    // 用退出前快照的 token 通知后端，避免先清 localStorage 导致 /auth/logout 无头触发 401
+    if (oldToken) {
+      authApi.logout(oldToken).catch(() => { /* ignore */ })
+    }
   }
 
   return { token, user, isLoggedIn, isAdmin, mustChangePassword,

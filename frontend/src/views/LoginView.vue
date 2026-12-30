@@ -1,17 +1,31 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { reactive, ref, onMounted } from 'vue'
+import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore, lsSetJson } from '@/stores/auth'
 import { authApi } from '@/api/auth'
+import { touchIdleActivity, readIdleLogoutNotice, clearIdleLogoutNotice } from '@/composables/useIdleLogout'
 import type { LoginResp } from '@/types'
 import { ElMessage } from 'element-plus'
 import logoUrl from '@/assets/logo.png'
 
 const router = useRouter()
+const route = useRoute()
 const auth = useAuthStore()
 const loading = ref(false)
 const showPwd = ref(false)   // 仅 UI：密码明文/密文切换
 const form = reactive({ username: '', password: '' })
+
+// 🆕 无操作自动退出后回到登录页的友好提示
+const idleNoticeMinutes = ref<number | null>(null)
+onMounted(() => {
+  const notice = readIdleLogoutNotice()
+  if (notice) {
+    idleNoticeMinutes.value = notice.minutes
+    clearIdleLogoutNotice()
+  } else if (route.query.reason === 'idle') {
+    idleNoticeMinutes.value = 0
+  }
+})
 
 // 🆕 外网登录两步闸门：第一步命中闸门（gate_required）→ 第二步输 6 位码（码由管理层企微告知）。
 //   桌面客户端默认免闸；但「客户端设备限制」开启后，不在名单里的机器同样会走到第二步。
@@ -54,6 +68,8 @@ async function finishLogin(resp: LoginResp) {
   auth.user = resp.user
   localStorage.setItem('pms_token', resp.access_token)
   lsSetJson('pms_user', resp.user)
+  touchIdleActivity()
+  clearIdleLogoutNotice()
   auth.menus = null  // 切换账号清菜单缓存，登录后重新拉取
   localStorage.removeItem('pms_menus')
   await auth.fetchMenus()
@@ -163,6 +179,12 @@ function backToPwd() {
       <div class="lg-sys">同辉智能项目管理系统</div>
       <div class="lg-welcome">欢迎登录</div>
       <div class="lg-rule"></div>
+
+      <div v-if="idleNoticeMinutes !== null" class="lg-gate-tip lg-idle-tip">
+        {{ idleNoticeMinutes > 0
+          ? `您已超过 ${idleNoticeMinutes} 分钟未操作，系统已为您自动安全退出，请重新登录。`
+          : '长时间未操作，系统已为您自动安全退出，请重新登录。' }}
+      </div>
 
       <label class="lg-label">账号</label>
       <div class="lg-field">

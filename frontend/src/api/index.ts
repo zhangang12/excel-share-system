@@ -10,7 +10,7 @@ export const http = axios.create({
 
 http.interceptors.request.use((config) => {
   const token = localStorage.getItem('pms_token')
-  if (token) config.headers.Authorization = `Bearer ${token}`
+  if (token && !config.headers.Authorization) config.headers.Authorization = `Bearer ${token}`
   // 🆕 桌面客户端在线统计：preload 注入 window.pmsDesktop（仅桌面端有），带统计头，
   //   后端中间件按 device_id upsert（60s 节流）；浏览器无此全局，不加头、行为不变。
   const dk = window.pmsDesktop
