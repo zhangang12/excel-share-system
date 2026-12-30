@@ -60,6 +60,26 @@
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
+    # 🆕 安全加固：外网验证码校验限频（防 6 位码并发穷举）
+    location = /api/auth/login/verify-gate {
+        limit_req zone=verify_gate_limit burst=10 nodelay;
+        proxy_pass http://backend:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # 🆕 安全加固：无鉴权桌面故障上报限频（防伪造随机 device_id 刷库）
+    location = /api/desktop/report {
+        limit_req zone=desktop_report_limit burst=20 nodelay;
+        proxy_pass http://backend:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
     # 🆕 Agent 流式问答（SSE）：必须关掉缓冲，否则 nginx 会把整个响应攒完再发，
     #   流式当场退化成"等 17 秒再一次性出现"，等于白做。
     #   放在 location /api/ 之前，前缀更长优先匹配。
@@ -90,6 +110,8 @@
 
     # WebSocket
     location /ws/ {
+        # 🆕 安全加固：/ws/ 握手 URL 带 ?token=JWT，关闭该路径访问日志防止明文凭证落盘
+        access_log off;
         proxy_pass http://backend:8000;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
